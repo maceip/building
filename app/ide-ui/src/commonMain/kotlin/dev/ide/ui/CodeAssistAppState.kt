@@ -522,7 +522,11 @@ class CodeAssistAppState(
                 val targetProject = (argument as? ProjectInfo)
                     ?: backend.project.takeIf { it.rootPath.isNotBlank() }
                     ?: backend.projects.projects().maxByOrNull { it.lastOpened }
-                if (targetProject != null && backend.project.rootPath != targetProject.rootPath) {
+                if (targetProject == null) {
+                    createProject()
+                    return
+                }
+                if (backend.project.rootPath != targetProject.rootPath) {
                     scope.launch {
                         if (backend.projects.openProject(targetProject.rootPath)) {
                             if (backend.build.supported()) {

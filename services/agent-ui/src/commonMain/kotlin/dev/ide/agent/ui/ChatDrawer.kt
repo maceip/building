@@ -229,7 +229,8 @@ fun ChatDrawer(
 ) {
     val chat by backend.agent.chatState.collectAsState()
     val models by backend.agent.models.collectAsState()
-    var cfg by remember { mutableStateOf(backend.agent.config()) }
+    val liteRtCorner by backend.agent.liteRtCornerState.collectAsState()
+    var cfg by remember(backend, liteRtCorner) { mutableStateOf(backend.agent.config()) }
     var input by remember { mutableStateOf(TextFieldValue("")) }
     var showProviders by remember { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
@@ -660,10 +661,17 @@ fun ChatDrawer(
             }
         }
         if (showProviders) {
-            AgentProvidersSheet(backend) {
-                showProviders = false
-                cfg = backend.agent.config()
-            }
+            AgentProvidersSheet(
+                backend = backend,
+                onClose = {
+                    showProviders = false
+                    cfg = backend.agent.config()
+                },
+                onOpenLiteRtCorner = {
+                    showProviders = false
+                    openScreen(SCREEN_LITERT_LM_CORNER)
+                },
+            )
         }
         if (showHistory) {
             AgentHistorySheet(backend) {

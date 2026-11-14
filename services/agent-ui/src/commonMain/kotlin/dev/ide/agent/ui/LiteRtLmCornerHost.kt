@@ -3,10 +3,14 @@ package dev.ide.agent.ui
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -821,6 +825,7 @@ fun LiteRtLmCornerHost(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun UniversalProviderCard(
     provider: UiLlmSwitchProviderProfile,
@@ -979,135 +984,173 @@ private fun UniversalProviderCard(
             }
 
             if (expanded) {
-                Column(
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
                         .background(chrome.bg)
                         .border(1.dp, chrome.hairline, RoundedCornerShape(10.dp))
                         .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    val formatOptions = UiLlmApiFormat.entries
-                    AgentSegmented(
-                        options = formatOptions.map { it.label },
-                        selectedIndex = formatOptions.indexOf(editFormat).coerceAtLeast(0),
-                        onSelect = { idx ->
-                            val picked = formatOptions.getOrElse(idx) { UiLlmApiFormat.OPENAI_CHAT }
-                            Log.traceUiAction(LiteRtCornerComponent.id.value, "SelectProviderApiFormat:${provider.id}:${picked.name}") {
-                                editFormat = picked
-                                Log.recordStateMutation(LiteRtCornerComponent.id.value, "apiFormat.${provider.id}", picked.name)
-                            }
-                        },
-                    )
-
-                    ProviderTextField(
-                        label = "Base URL",
-                        value = editBaseUrl,
-                        onValueChange = { editBaseUrl = it },
-                        testTag = "ccswitch_baseurl_${provider.id}",
-                    )
-
-                    if (provider.endpointCandidates.size > 1) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    val stackTiersVertically = maxWidth < 480.dp
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        val formatOptions = UiLlmApiFormat.entries
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            provider.endpointCandidates.forEach { candidateUrl ->
-                                AgentGhostButton(
-                                    label = "Endpoint ${candidateUrl.removePrefix("https://").removePrefix("http://")}",
+                            formatOptions.forEach { fmt ->
+                                AgentChip(
+                                    label = fmt.label,
+                                    selected = fmt == editFormat,
                                     onClick = {
-                                        Log.traceUiAction(LiteRtCornerComponent.id.value, "PickEndpointCandidate:${provider.id}") {
-                                            editBaseUrl = candidateUrl
-                                            Log.recordStateMutation(LiteRtCornerComponent.id.value, "candidateUrl.${provider.id}", candidateUrl)
+                                        Log.traceUiAction(LiteRtCornerComponent.id.value, "SelectProviderApiFormat:${provider.id}:${fmt.name}") {
+                                            editFormat = fmt
+                                            Log.recordStateMutation(LiteRtCornerComponent.id.value, "apiFormat.${provider.id}", fmt.name)
                                         }
                                     },
                                 )
                             }
                         }
-                    }
 
-                    if (provider.requiresApiKey) {
                         ProviderTextField(
-                            label = "API Key / Bearer Token",
-                            value = editApiKey,
-                            onValueChange = { editApiKey = it },
-                            testTag = "ccswitch_apikey_${provider.id}",
+                            label = "Base URL",
+                            value = editBaseUrl,
+                            onValueChange = { editBaseUrl = it },
+                            testTag = "ccswitch_baseurl_${provider.id}",
                         )
-                    }
 
-                    ProviderTextField(
-                        label = "Default Model",
-                        value = editDefaultModel,
-                        onValueChange = { editDefaultModel = it },
-                        testTag = "ccswitch_model_${provider.id}",
-                    )
+                        if (provider.endpointCandidates.size > 1) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                provider.endpointCandidates.forEach { candidateUrl ->
+                                    AgentGhostButton(
+                                        label = "Endpoint ${candidateUrl.removePrefix("https://").removePrefix("http://")}",
+                                        onClick = {
+                                            Log.traceUiAction(LiteRtCornerComponent.id.value, "PickEndpointCandidate:${provider.id}") {
+                                                editBaseUrl = candidateUrl
+                                                Log.recordStateMutation(LiteRtCornerComponent.id.value, "candidateUrl.${provider.id}", candidateUrl)
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Column(Modifier.weight(1f)) {
+                        if (provider.requiresApiKey) {
                             ProviderTextField(
-                                label = "Haiku Tier",
-                                value = editHaikuModel,
-                                onValueChange = { editHaikuModel = it },
-                                testTag = "ccswitch_haiku_${provider.id}",
+                                label = "API Key / Bearer Token",
+                                value = editApiKey,
+                                onValueChange = { editApiKey = it },
+                                testTag = "ccswitch_apikey_${provider.id}",
                             )
                         }
-                        Column(Modifier.weight(1f)) {
-                            ProviderTextField(
-                                label = "Sonnet Tier",
-                                value = editSonnetModel,
-                                onValueChange = { editSonnetModel = it },
-                                testTag = "ccswitch_sonnet_${provider.id}",
-                            )
-                        }
-                        Column(Modifier.weight(1f)) {
-                            ProviderTextField(
-                                label = "Opus Tier",
-                                value = editOpusModel,
-                                onValueChange = { editOpusModel = it },
-                                testTag = "ccswitch_opus_${provider.id}",
-                            )
-                        }
-                    }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        AgentPrimaryButton(
-                            label = "Save ${provider.name}",
-                            onClick = {
-                                onSaveProvider(
-                                    UiLlmSwitchProviderInput(
-                                        id = provider.id,
-                                        name = provider.name,
-                                        presetId = provider.presetId,
-                                        category = provider.category,
-                                        apiFormat = editFormat,
-                                        baseUrl = editBaseUrl.trim(),
-                                        apiKey = editApiKey.trim(),
-                                        caCertificatePem = provider.caCertificatePem,
-                                        defaultModel = editDefaultModel.trim(),
-                                        haikuModel = editHaikuModel.trim(),
-                                        sonnetModel = editSonnetModel.trim(),
-                                        opusModel = editOpusModel.trim(),
-                                        reasoningEffort = provider.modelMapping.reasoningEffort,
-                                        inFailoverQueue = provider.inFailoverQueue,
-                                        inAggregationStack = provider.inAggregationStack,
-                                        requiresApiKey = provider.requiresApiKey,
-                                    ),
+                        ProviderTextField(
+                            label = "Default Model",
+                            value = editDefaultModel,
+                            onValueChange = { editDefaultModel = it },
+                            testTag = "ccswitch_model_${provider.id}",
+                        )
+
+                        if (stackTiersVertically) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                ProviderTextField(
+                                    label = "Haiku Tier",
+                                    value = editHaikuModel,
+                                    onValueChange = { editHaikuModel = it },
+                                    testTag = "ccswitch_haiku_${provider.id}",
                                 )
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (!provider.active && !provider.id.equals("litert", ignoreCase = true)) {
-                            AgentGhostButton(
-                                label = "Remove ${provider.name}",
-                                onClick = onDeleteProvider,
+                                ProviderTextField(
+                                    label = "Sonnet Tier",
+                                    value = editSonnetModel,
+                                    onValueChange = { editSonnetModel = it },
+                                    testTag = "ccswitch_sonnet_${provider.id}",
+                                )
+                                ProviderTextField(
+                                    label = "Opus Tier",
+                                    value = editOpusModel,
+                                    onValueChange = { editOpusModel = it },
+                                    testTag = "ccswitch_opus_${provider.id}",
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    ProviderTextField(
+                                        label = "Haiku Tier",
+                                        value = editHaikuModel,
+                                        onValueChange = { editHaikuModel = it },
+                                        testTag = "ccswitch_haiku_${provider.id}",
+                                    )
+                                }
+                                Column(Modifier.weight(1f)) {
+                                    ProviderTextField(
+                                        label = "Sonnet Tier",
+                                        value = editSonnetModel,
+                                        onValueChange = { editSonnetModel = it },
+                                        testTag = "ccswitch_sonnet_${provider.id}",
+                                    )
+                                }
+                                Column(Modifier.weight(1f)) {
+                                    ProviderTextField(
+                                        label = "Opus Tier",
+                                        value = editOpusModel,
+                                        onValueChange = { editOpusModel = it },
+                                        testTag = "ccswitch_opus_${provider.id}",
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            AgentPrimaryButton(
+                                label = "Save ${provider.name}",
+                                onClick = {
+                                    onSaveProvider(
+                                        UiLlmSwitchProviderInput(
+                                            id = provider.id,
+                                            name = provider.name,
+                                            presetId = provider.presetId,
+                                            category = provider.category,
+                                            apiFormat = editFormat,
+                                            baseUrl = editBaseUrl.trim(),
+                                            apiKey = editApiKey.trim(),
+                                            caCertificatePem = provider.caCertificatePem,
+                                            defaultModel = editDefaultModel.trim(),
+                                            haikuModel = editHaikuModel.trim(),
+                                            sonnetModel = editSonnetModel.trim(),
+                                            opusModel = editOpusModel.trim(),
+                                            reasoningEffort = provider.modelMapping.reasoningEffort,
+                                            inFailoverQueue = provider.inFailoverQueue,
+                                            inAggregationStack = provider.inAggregationStack,
+                                            requiresApiKey = provider.requiresApiKey,
+                                        ),
+                                    )
+                                },
+                                modifier = Modifier.weight(1f),
                             )
+                            if (!provider.active && !provider.id.equals("litert", ignoreCase = true)) {
+                                AgentGhostButton(
+                                    label = "Remove ${provider.name}",
+                                    onClick = onDeleteProvider,
+                                )
+                            }
                         }
                     }
                 }
@@ -1124,24 +1167,65 @@ private fun ProviderTextField(
     testTag: String,
 ) {
     val chrome = AgentUi.chrome
+    val clipboard = LocalClipboardManager.current
+    var emptyNotice by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(label, fontSize = 11.5.sp, color = chrome.textFaint, fontWeight = FontWeight.Medium)
-        Box(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
                 .background(chrome.surface)
                 .border(1.dp, chrome.hairlineStrong, RoundedCornerShape(8.dp))
                 .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             BasicTextField(
                 value = value,
-                onValueChange = onValueChange,
+                onValueChange = {
+                    emptyNotice = false
+                    onValueChange(it)
+                },
                 singleLine = true,
                 textStyle = MaterialTheme.typography.bodySmall.copy(color = chrome.text),
                 cursorBrush = SolidColor(chrome.accent),
-                modifier = Modifier.fillMaxWidth().testTag(testTag),
+                modifier = Modifier.weight(1f).testTag(testTag),
             )
+            if (value.isNotEmpty()) {
+                Text(
+                    "Clear $label",
+                    fontSize = 11.sp,
+                    color = chrome.textMuted,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable {
+                            emptyNotice = false
+                            onValueChange("")
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            } else {
+                Text(
+                    if (emptyNotice) "Clipboard empty" else "Paste $label",
+                    fontSize = 11.sp,
+                    color = chrome.accent,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable {
+                            val clip = clipboard.getText()?.text?.trim().orEmpty()
+                            if (clip.isNotEmpty()) {
+                                emptyNotice = false
+                                onValueChange(clip)
+                            } else {
+                                emptyNotice = !emptyNotice
+                            }
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
         }
     }
 }

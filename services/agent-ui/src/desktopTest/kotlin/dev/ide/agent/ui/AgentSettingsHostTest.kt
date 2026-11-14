@@ -237,6 +237,13 @@ class AgentSettingsHostTest {
             clickText("Claude Sonnet 4.6")
             assertEquals("claude-sonnet-4-6", fakeAgent.selectedModelId)
 
+            // 4b. Verify "Reset model" restores defaultModel ("gemini-3.1-pro") and "Clear key" clears the API key.
+            clickText("Reset model")
+            assertEquals("gemini-3.1-pro", fakeAgent.selectedModelId)
+            clickText("Clear key")
+            assertEquals("", fakeAgent.providerKeys["antigravity"])
+            assertTrue("Paste key" in collectTexts(scene))
+
             // 5. Click reasoning effort "High" -> updates effort in AgentService.
             clickText("High")
             assertEquals("high", fakeAgent.selectedEffort)
@@ -303,6 +310,8 @@ class AgentSettingsHostTest {
                         fakeAgent.selectedModelId,
                         fakeAgent.selectedEffort,
                         fakeAgent.selectedMode,
+                        fakeAgent.providerKeys.toMap(),
+                        fakeAgent.providerBaseUrls.toMap(),
                         openedScreens.toList(),
                         backCalls,
                     )

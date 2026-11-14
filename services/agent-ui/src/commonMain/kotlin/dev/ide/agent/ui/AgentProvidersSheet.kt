@@ -8,6 +8,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -35,6 +37,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -61,6 +65,7 @@ import dev.ide.agent.ui.generated.resources.chat_providers_title
 import dev.ide.agent.ui.generated.resources.chat_show
 import dev.ide.ui.icons.CaIcons
 import dev.ide.ui.screens.AgentChip
+import dev.ide.ui.screens.AgentGhostButton
 import dev.ide.ui.screens.AgentPrimaryButton
 import dev.ide.ui.theme.AgentUi
 import org.jetbrains.compose.resources.stringResource
@@ -72,7 +77,11 @@ import org.jetbrains.compose.resources.stringResource
  * Reached from the chat header's key button and the empty-state call to action. See docs/agentic-coding.md.
  */
 @Composable
-internal fun AgentProvidersSheet(backend: IdeBackend, onClose: () -> Unit) {
+internal fun AgentProvidersSheet(
+    backend: IdeBackend,
+    onOpenLiteRtCorner: (() -> Unit)? = null,
+    onClose: () -> Unit = {},
+) {
     var cfg by remember { mutableStateOf(backend.agent.config()) }
     val chrome = AgentUi.chrome
     CenteredDialog(visible = true, onDismiss = onClose) {
@@ -115,6 +124,7 @@ internal fun AgentProvidersSheet(backend: IdeBackend, onClose: () -> Unit) {
                         onSetBaseUrl = { backend.agent.setProviderBaseUrl(provider.id, it); cfg = backend.agent.config() },
                         onPickModel = { backend.agent.setModel(it); cfg = backend.agent.config() },
                         onSetGateway = { url, model, ca -> backend.agent.setGateway(url, model, ca); cfg = backend.agent.config() },
+                        onOpenLiteRtCorner = onOpenLiteRtCorner,
                     )
                 }
             }
@@ -155,6 +165,7 @@ private fun providerBaseUrlHint(id: String): String = when (id) {
     else -> "Endpoint override (optional)"
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ProviderCard(
     provider: UiAgentProvider,
@@ -168,12 +179,14 @@ internal fun ProviderCard(
     onSetBaseUrl: (String) -> Unit,
     onPickModel: (String) -> Unit,
     onSetGateway: (String, String, String) -> Unit,
+    onOpenLiteRtCorner: (() -> Unit)? = null,
 ) {
     val chrome = AgentUi.chrome
     val isGateway = provider.id == "gateway"
     val isLiteRt = provider.id == "litert"
     var key by remember(provider.id) { mutableStateOf(provider.apiKey) }
     var customBaseUrl by remember(provider.id) { mutableStateOf(oneLine(provider.baseUrl)) }
+    var customModel by remember(provider.id, activeModel) { mutableStateOf(activeModel) }
     var baseUrl by remember(provider.id) { mutableStateOf(oneLine(gatewayBaseUrl)) }
     var model by remember(provider.id) { mutableStateOf(gatewayModel) }
     var caCert by remember(provider.id) { mutableStateOf(gatewayCaCert) }
@@ -183,19 +196,25 @@ internal fun ProviderCard(
     // A selected card is a tonal container, so its text and its radio dot take the container's own content
     // colour. Leaving them on onSurface is the classic pairing slip: legible in one theme, muddy in the other.
     val container = if (selected) chrome.surfaceAlt else chrome.bg
-    val onContainer = if (selected) chrome.text else chrome.text
+    val onContainer = chrome.text
     val subtitle = providerSubtitle(provider.id)
     Column(
         Modifier.fillMaxWidth()
             .clip(shape)
             .background(container, shape)
             .border(1.dp, if (selected) chrome.accent else chrome.hairline, shape)
-            .semantics { this.selected = selected }
-            .clickable(onClick = onSelect)
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(AgentUi.radius.control))
+                .clickable(onClick = onSelect)
+                .testTag("provider_header_${provider.id}"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             RadioDot(selected, if (selected) chrome.accent else chrome.textFaint)
             Column(Modifier.weight(1f)) {
                 Text(
@@ -223,42 +242,102 @@ internal fun ProviderCard(
         if (selected) {
             if (!isLiteRt) {
                 val defaultKeyPlaceholder = stringResource(if (isGateway) Res.string.chat_api_key_optional else Res.string.chat_api_key)
-                SecretField(key, providerKeyPlaceholder(provider.id, defaultKeyPlaceholder)) { key = it; onSetKey(it) }
+                SecretField(
+                    value = key,
+                    placeholder = providerKeyPlaceholder(provider.id, defaultKeyPlaceholder),
+                    testTag = "provider_key_input_${provider.id}",
+                    onValueChange = { key = it; onSetKey(it) },
+                )
             }
             if (!isGateway && provider.models.isNotEmpty()) {
-                Row(
-                    Modifier.fillMaxWidth(),
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    provider.models.take(4).forEach { m ->
+                    provider.models.forEach { m ->
                         val isChosen = m.id == activeModel
                         AgentChip(
                             label = m.displayName,
                             selected = isChosen,
-                            onClick = { onPickModel(m.id) },
+                            onClick = {
+                                customModel = m.id
+                                onPickModel(m.id)
+                            },
                         )
                     }
                 }
                 if (!isLiteRt) {
-                    PlainField(customBaseUrl, providerBaseUrlHint(provider.id)) {
-                        customBaseUrl = oneLine(it)
-                        onSetBaseUrl(customBaseUrl)
-                    }
+                    PlainField(
+                        value = customModel,
+                        placeholder = "Model ID (default: ${provider.defaultModel.ifBlank { "auto" }})",
+                        testTag = "provider_model_input_${provider.id}",
+                        pasteLabel = "Paste model",
+                        clearLabel = "Reset model",
+                        showClearWhenNotEmpty = customModel.isNotBlank() && customModel != provider.defaultModel,
+                        onClear = {
+                            val fallback = provider.defaultModel
+                            customModel = fallback
+                            onPickModel(fallback)
+                        },
+                        onValueChange = {
+                            customModel = oneLine(it)
+                            onPickModel(customModel)
+                        },
+                    )
+                    PlainField(
+                        value = customBaseUrl,
+                        placeholder = providerBaseUrlHint(provider.id),
+                        testTag = "provider_baseurl_input_${provider.id}",
+                        pasteLabel = "Paste URL",
+                        clearLabel = "Clear URL",
+                        onValueChange = {
+                            customBaseUrl = oneLine(it)
+                            onSetBaseUrl(customBaseUrl)
+                        },
+                    )
                 } else {
                     Text(
                         if (hasKey) "Verified .litertlm model active (${provider.baseUrl})" else "Manage .litertlm models in the Self-Serve LiteRT-LM Corner",
                         color = chrome.textFaint,
                         style = MaterialTheme.typography.labelSmall,
                     )
+                    if (onOpenLiteRtCorner != null) {
+                        AgentGhostButton(
+                            label = "Open LiteRT-LM Model Catalog",
+                            onClick = onOpenLiteRtCorner,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             }
             if (isGateway) {
                 // A single-line field shows only the first line of a multi-line paste, so a pasted "URL + key" block
                 // looked like a clean URL while the rest still went into requests. Flatten it so all of it is visible.
-                PlainField(baseUrl, stringResource(Res.string.chat_base_url)) { baseUrl = oneLine(it); onSetGateway(baseUrl, model, caCert) }
-                PlainField(model, stringResource(Res.string.chat_model)) { model = it; onSetGateway(baseUrl, it, caCert) }
-                PlainField(caCert, stringResource(Res.string.chat_ca_cert)) { caCert = it; onSetGateway(baseUrl, model, it) }
+                PlainField(
+                    value = baseUrl,
+                    placeholder = stringResource(Res.string.chat_base_url),
+                    testTag = "provider_gateway_url_input",
+                    pasteLabel = "Paste URL",
+                    clearLabel = "Clear URL",
+                    onValueChange = { baseUrl = oneLine(it); onSetGateway(baseUrl, model, caCert) },
+                )
+                PlainField(
+                    value = model,
+                    placeholder = stringResource(Res.string.chat_model),
+                    testTag = "provider_gateway_model_input",
+                    pasteLabel = "Paste model",
+                    clearLabel = "Clear model",
+                    onValueChange = { model = oneLine(it); onSetGateway(baseUrl, model, caCert) },
+                )
+                PlainField(
+                    value = caCert,
+                    placeholder = stringResource(Res.string.chat_ca_cert),
+                    testTag = "provider_gateway_cacert_input",
+                    pasteLabel = "Paste CA",
+                    clearLabel = "Clear CA",
+                    onValueChange = { caCert = it; onSetGateway(baseUrl, model, it) },
+                )
                 Text(stringResource(Res.string.chat_ca_cert_hint), color = chrome.textFaint, style = MaterialTheme.typography.labelSmall)
                 Text(stringResource(Res.string.chat_gateway_hint), color = chrome.textFaint, style = MaterialTheme.typography.labelSmall)
             }
@@ -283,8 +362,15 @@ private fun RadioDot(selected: Boolean, selectedTint: Color = AgentUi.chrome.acc
 }
 
 @Composable
-private fun SecretField(value: String, placeholder: String, onValueChange: (String) -> Unit) {
+private fun SecretField(
+    value: String,
+    placeholder: String,
+    testTag: String = "",
+    onValueChange: (String) -> Unit,
+) {
     var visible by remember { mutableStateOf(false) }
+    var emptyClipboardNotice by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
     val chrome = AgentUi.chrome
     val shape = RoundedCornerShape(AgentUi.radius.control)
     Row(
@@ -295,15 +381,50 @@ private fun SecretField(value: String, placeholder: String, onValueChange: (Stri
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Box(Modifier.weight(1f)) {
-            if (value.isEmpty()) Text(placeholder, color = chrome.textFaint, style = MaterialTheme.typography.bodyMedium)
+            if (value.isEmpty()) Text(placeholder, color = chrome.textFaint, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             BasicTextField(
                 value = value,
-                onValueChange = onValueChange,
+                onValueChange = {
+                    emptyClipboardNotice = false
+                    onValueChange(oneLine(it))
+                },
                 singleLine = true,
                 textStyle = MaterialTheme.typography.bodyMedium.copy(color = chrome.text),
                 cursorBrush = SolidColor(chrome.accent),
                 visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().let { if (testTag.isNotEmpty()) it.testTag(testTag) else it },
+            )
+        }
+        if (value.isNotEmpty()) {
+            Text(
+                "Clear key",
+                color = chrome.textMuted,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.clip(RoundedCornerShape(AgentUi.radius.chip))
+                    .clickable {
+                        emptyClipboardNotice = false
+                        onValueChange("")
+                    }
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        } else {
+            Text(
+                if (emptyClipboardNotice) "Clipboard empty" else "Paste key",
+                color = chrome.accent,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clip(RoundedCornerShape(AgentUi.radius.chip))
+                    .clickable {
+                        val clip = oneLine(clipboard.getText()?.text.orEmpty()).trim()
+                        if (clip.isNotEmpty()) {
+                            emptyClipboardNotice = false
+                            onValueChange(clip)
+                        } else {
+                            emptyClipboardNotice = !emptyClipboardNotice
+                        }
+                    }
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
             )
         }
         Text(
@@ -317,22 +438,72 @@ private fun SecretField(value: String, placeholder: String, onValueChange: (Stri
 }
 
 @Composable
-private fun PlainField(value: String, placeholder: String, onValueChange: (String) -> Unit) {
+private fun PlainField(
+    value: String,
+    placeholder: String,
+    testTag: String = "",
+    pasteLabel: String = "Paste",
+    clearLabel: String = "Clear",
+    showClearWhenNotEmpty: Boolean = true,
+    onClear: (() -> Unit)? = null,
+    onValueChange: (String) -> Unit,
+) {
+    var emptyClipboardNotice by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
     val chrome = AgentUi.chrome
     val shape = RoundedCornerShape(AgentUi.radius.control)
-    Box(
+    Row(
         Modifier.fillMaxWidth().clip(shape).background(chrome.bg)
             .border(1.dp, chrome.hairlineStrong, shape)
             .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (value.isEmpty()) Text(placeholder, color = chrome.textFaint, style = MaterialTheme.typography.bodyMedium)
-        BasicTextField(
-            value = value,
-            onValueChange = onValueChange,
-            singleLine = true,
-            textStyle = MaterialTheme.typography.bodyMedium.copy(color = chrome.text),
-            cursorBrush = SolidColor(chrome.accent),
-            modifier = Modifier.fillMaxWidth(),
-        )
+        Box(Modifier.weight(1f)) {
+            if (value.isEmpty()) Text(placeholder, color = chrome.textFaint, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            BasicTextField(
+                value = value,
+                onValueChange = {
+                    emptyClipboardNotice = false
+                    onValueChange(it)
+                },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = chrome.text),
+                cursorBrush = SolidColor(chrome.accent),
+                modifier = Modifier.fillMaxWidth().let { if (testTag.isNotEmpty()) it.testTag(testTag) else it },
+            )
+        }
+        if (value.isNotEmpty() && showClearWhenNotEmpty) {
+            Text(
+                clearLabel,
+                color = chrome.textMuted,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.clip(RoundedCornerShape(AgentUi.radius.chip))
+                    .clickable {
+                        emptyClipboardNotice = false
+                        if (onClear != null) onClear() else onValueChange("")
+                    }
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        } else if (value.isEmpty()) {
+            Text(
+                if (emptyClipboardNotice) "Clipboard empty" else pasteLabel,
+                color = chrome.accent,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clip(RoundedCornerShape(AgentUi.radius.chip))
+                    .clickable {
+                        val clip = oneLine(clipboard.getText()?.text.orEmpty()).trim()
+                        if (clip.isNotEmpty()) {
+                            emptyClipboardNotice = false
+                            onValueChange(clip)
+                        } else {
+                            emptyClipboardNotice = !emptyClipboardNotice
+                        }
+                    }
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
     }
 }

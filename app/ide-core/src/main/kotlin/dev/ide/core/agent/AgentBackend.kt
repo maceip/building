@@ -586,11 +586,13 @@ internal class AgentBackend(private val ctx: BackendContext) : AgentService {
 
     override fun setPermissionMode(mode: UiAgentPermissionMode) {
         ctx.manager?.setPreference(MODE_PREF, mode.toDomain().name)
+        syncLiteRtCornerState()
     }
 
     override fun setEffort(effort: String) {
         val normalized = effort.ifBlank { REASONING_EFFORT_DEFAULT }
         ctx.manager?.setPreference("settings.$AI_PAGE.reasoningEffort", normalized)
+        syncLiteRtCornerState()
         resetLoop()
     }
 
@@ -600,8 +602,53 @@ internal class AgentBackend(private val ctx: BackendContext) : AgentService {
         ctx.manager?.setPreference("settings.$AI_PAGE.$field", model)
         if (selected == LiteRtLmProvider.ID && liteRtManager.verifiedArtifact(model) != null) {
             liteRtManager.activateModel(model)
-            syncLiteRtCornerState()
+        } else {
+            liteRtManager.providerProfile(selected)?.let { prof ->
+                if (model.isNotBlank()) {
+                    liteRtManager.upsertProviderProfile(prof.copy(defaultModel = model.trim()))
+                }
+            }
         }
+        syncLiteRtCornerState()
+        resetLoop()
+    }
+
+    internal fun onSettingsPageChanged(key: String, values: dev.ide.platform.settings.PreferenceReader) {
+        when (key) {
+            FTP_PREF -> setFtpServerEnabled(values.bool(key, false))
+            "mcpServer" -> {
+                val enabled = values.bool(key, false)
+                if (enabled) {
+                    if (mcpServer == null) mcpServer = startMcpServer()
+                } else {
+                    mcpServer?.close()
+                    mcpServer = null
+                }
+            }
+            "provider" -> {
+                val providerId = values.string(key, "anthropic")
+                liteRtManager.switchUniversalProvider(providerId)
+            }
+            "anthropicKey" -> liteRtManager.providerProfile("anthropic")?.let { liteRtManager.upsertProviderProfile(it.copy(apiKey = values.string(key, ""))) }
+            "openaiKey" -> liteRtManager.providerProfile("openai")?.let { liteRtManager.upsertProviderProfile(it.copy(apiKey = values.string(key, ""))) }
+            "geminiKey" -> liteRtManager.providerProfile("gemini")?.let { liteRtManager.upsertProviderProfile(it.copy(apiKey = values.string(key, ""))) }
+            "antigravityKey" -> liteRtManager.providerProfile("antigravity")?.let { liteRtManager.upsertProviderProfile(it.copy(apiKey = values.string(key, ""))) }
+            "openrouterKey" -> liteRtManager.providerProfile("openrouter")?.let { liteRtManager.upsertProviderProfile(it.copy(apiKey = values.string(key, ""))) }
+            "museKey" -> liteRtManager.providerProfile("muse")?.let { liteRtManager.upsertProviderProfile(it.copy(apiKey = values.string(key, ""))) }
+            "mimoKey" -> liteRtManager.providerProfile("mimo")?.let { liteRtManager.upsertProviderProfile(it.copy(apiKey = values.string(key, ""))) }
+            "gatewayBaseUrl", "gatewayKey", "gatewayModel" -> {
+                liteRtManager.providerProfile(GATEWAY)?.let { prof ->
+                    liteRtManager.upsertProviderProfile(
+                        prof.copy(
+                            baseUrl = values.string("gatewayBaseUrl", prof.baseUrl).trim(),
+                            apiKey = values.string("gatewayKey", prof.apiKey),
+                            defaultModel = values.string("gatewayModel", prof.defaultModel).trim().ifBlank { prof.defaultModel },
+                        ),
+                    )
+                }
+            }
+        }
+        syncLiteRtCornerState()
         resetLoop()
     }
 

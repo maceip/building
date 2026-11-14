@@ -243,6 +243,10 @@ class ZCodeAgentService(
             .getOrDefault(UiAgentPermissionMode.AUTO_ACCEPT)
 
     override fun config(): UiAgentConfig {
+        val hostCfg = hostAgent?.invoke()?.config()
+        if (hostCfg != null) {
+            return hostCfg
+        }
         val provider = UiAgentProvider(
             id = providerId(),
             displayName = providerId().replaceFirstChar { it.uppercase() },
@@ -261,30 +265,42 @@ class ZCodeAgentService(
     }
 
     override fun refreshModels() {
+        hostAgent?.invoke()?.refreshModels()
         _models.value = listOfNotNull(modelId().takeIf { it.isNotBlank() }?.let { UiAgentModel(it, it) })
     }
 
     override fun setModel(model: String) {
+        hostAgent?.invoke()?.setModel(model)
         prefs.edit().putString(KEY_MODEL, model).apply()
         writeProviderConfig()
         refreshModels()
     }
 
     override fun setEffort(effort: String) {
+        hostAgent?.invoke()?.setEffort(effort)
         prefs.edit().putString(KEY_EFFORT, effort).apply()
     }
 
     override fun selectProvider(id: String) {
+        hostAgent?.invoke()?.selectProvider(id)
         prefs.edit().putString(KEY_PROVIDER, id).apply()
         writeProviderConfig()
     }
 
     override fun setProviderKey(providerId: String, key: String) {
+        hostAgent?.invoke()?.setProviderKey(providerId, key)
         prefs.edit().putString(KEY_PROVIDER, providerId).putString(KEY_API_KEY, key).apply()
         writeProviderConfig()
     }
 
+    override fun setProviderBaseUrl(providerId: String, baseUrl: String) {
+        hostAgent?.invoke()?.setProviderBaseUrl(providerId, baseUrl)
+        prefs.edit().putString(KEY_BASE_URL, baseUrl).apply()
+        writeProviderConfig()
+    }
+
     override fun setGateway(baseUrl: String, model: String, caCert: String) {
+        hostAgent?.invoke()?.setGateway(baseUrl, model, caCert)
         prefs.edit()
             .putString(KEY_PROVIDER, "gateway")
             .putString(KEY_BASE_URL, baseUrl)
@@ -294,6 +310,7 @@ class ZCodeAgentService(
     }
 
     override fun setPermissionMode(mode: UiAgentPermissionMode) {
+        hostAgent?.invoke()?.setPermissionMode(mode)
         prefs.edit().putString(KEY_MODE, mode.name).apply()
     }
 
