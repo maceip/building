@@ -17,6 +17,7 @@ headers only appear after a call has already been paid for.
 """
 from __future__ import annotations
 
+import random
 import time
 from dataclasses import dataclass, field
 from typing import Callable
@@ -71,10 +72,14 @@ class RateLimiter:
         config,
         sleeper: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+        random_source: Callable[[], float] = random.random,
     ) -> None:
         self._config = config
         self._sleep = sleeper
         self._clock = clock
+        self._wall_clock = wall_clock
+        self._random = random_source
         self._last_call_at = 0.0
         self._blocked_until = 0.0
         self._buckets = {
@@ -87,6 +92,15 @@ class RateLimiter:
         self.total_web_calls = 0
         self.rate_limited_hits = 0
         self.backoff_until = 0.0
+        # Consecutive requests since the last pause - the "read a few pages,
+        # then look away" pattern.
+        self._burst_count = 0
+        # Requests made today, against the hard daily ceiling.
+        self._day = ""
+        self._day_calls = 0
+        # How long to stay quiet after a secondary rate limit, doubling on
+        # every repeat.
+        self._quarantine_seconds = 0.0
 
     # ------------------------------------------------------------------
     # Introspection
@@ -110,6 +124,48 @@ class RateLimiter:
         return out
 
     # ------------------------------------------------------------------
+    # Traffic shaping
+    # ------------------------------------------------------------------
+    def _roll_day(self) -> None:
+        today = time.strftime("%Y-%m-%d", time.localtime(self._wall_clock()))
+        if today != self._day:
+            self._day = today
+            self._day_calls = 0
+
+    def _night_scale(self) -> float:
+        """How much LONGER to wait during the small hours.
+
+        A machine that crawls at exactly the same rate at 3am as at 3pm is
+        the thing that gets noticed, so the gap is stretched overnight.
+        """
+        config = self._config
+        hour = time.localtime(self._wall_clock()).tm_hour
+        start = getattr(config, "night_start_hour", 1)
+        end = getattr(config, "night_end_hour", 7)
+        if start <= end:
+            in_night = start <= hour < end
+        else:  # the window wraps around midnight
+            in_night = hour >= start or hour < end
+        if not in_night:
+            return 1.0
+        factor = getattr(config, "night_factor", 0.35) or 1.0
+        return 1.0 / max(0.05, factor)
+
+    def daily_calls(self) -> int:
+        self._roll_day()
+        return self._day_calls
+
+    def seed_daily_count(self, count: int) -> None:
+        """Carry the day's count across a restart.
+
+        The daily ceiling has to survive the daemon being restarted, or a
+        crash loop would reset it and the crawler could spend a whole day in
+        an hour. The count comes from the audit trail, which is on disk.
+        """
+        self._roll_day()
+        self._day_calls = max(0, count)
+
+    # ------------------------------------------------------------------
     # Budget accounting
     # ------------------------------------------------------------------
     def _budget_for(self, resource: str) -> BucketState:
@@ -127,10 +183,16 @@ class RateLimiter:
 
     def can_spend(self, resource: str) -> bool:
         now = self._clock()
+        self._roll_day()
         bucket = self._budget_for(resource)
         bucket.roll_window_if_needed(now)
         ceiling = self._budget_ceiling(resource)
         if bucket.window_calls >= ceiling:
+            return False
+        # The hard daily ceiling sits above every hourly budget: whatever
+        # the hourly numbers are tuned to, the day cannot run away.
+        daily_cap = getattr(self._config, "daily_request_cap", 0)
+        if daily_cap and self._day_calls >= daily_cap:
             return False
         if resource == "search":
             hour_bucket = self._buckets["search_hour"]
@@ -158,6 +220,19 @@ class RateLimiter:
             self._sleep(self._blocked_until - now)
             now = self._clock()
 
+        if not web:
+            # The gap is drawn afresh every time. A fixed interval is the
+            # clearest possible signature of a scraper, and GitHub's
+            # secondary rate limits are explicitly about burstiness, not
+            # just volume. People click at irregular intervals, so this
+            # does too.
+            low = getattr(self._config, "api_min_interval", interval)
+            high = max(low, getattr(self._config, "api_max_interval", interval))
+            interval = low + (high - low) * self._random()
+            # And it stretches overnight, because a machine that crawls at
+            # 3am exactly as fast as at 3pm is the thing that gets noticed.
+            interval *= self._night_scale()
+
         elapsed = now - self._last_call_at
         if elapsed < interval:
             self._sleep(interval - elapsed)
@@ -170,6 +245,7 @@ class RateLimiter:
     # ------------------------------------------------------------------
     def record_api_call(self, resource: str) -> None:
         now = self._clock()
+        self._roll_day()
         bucket = self._budget_for(resource)
         bucket.roll_window_if_needed(now)
         bucket.window_calls += 1
@@ -178,6 +254,18 @@ class RateLimiter:
             hour_bucket.roll_window_if_needed(now)
             hour_bucket.window_calls += 1
         self.total_api_calls += 1
+        self._day_calls += 1
+
+        # After a few requests in a row, pause. Reading several pages in a
+        # row and then stopping for a while is how people actually browse;
+        # a machine that never pauses does not.
+        self._burst_count += 1
+        burst_size = getattr(self._config, "burst_size", 0)
+        if burst_size and self._burst_count >= burst_size:
+            self._burst_count = 0
+            pause = getattr(self._config, "burst_pause", 0.0) * self._night_scale()
+            if pause > 0:
+                self._sleep(pause)
 
     def record_web_call(self) -> None:
         self.total_web_calls += 1
@@ -197,8 +285,21 @@ class RateLimiter:
         if reset:
             bucket.reset_at = reset
 
-    def note_rate_limited(self, headers, retry_after: float | None = None) -> float:
-        """Record a 403/429 and compute how long to back off. Returns seconds."""
+    def note_rate_limited(
+        self,
+        headers,
+        retry_after: float | None = None,
+        resource: str = "core",
+    ) -> float:
+        """Record a 403/429 and compute how long to back off. Returns seconds.
+
+        A PRIMARY limit (the hourly bucket is empty) resets on GitHub's own
+        schedule, so we wait it out. A SECONDARY limit - the one that means
+        "this looks like an abusive client" - is treated far more seriously:
+        the crawler goes completely quiet for half an hour, and doubles that
+        every time it happens again. Being blocked is much worse than being
+        slow.
+        """
         self.rate_limited_hits += 1
         now = self._clock()
         remaining = _header(headers, "x-ratelimit-remaining")
@@ -212,11 +313,19 @@ class RateLimiter:
                 wait = max(0.0, float(int(reset)) - time.time())
             except ValueError:
                 wait = 0.0
-        if wait <= 0:
-            # Secondary rate limit / abuse detection: back off generously.
-            wait = 60.0
 
-        wait = min(max(wait, 1.0), 3600.0)
+        if wait <= 0:
+            # Secondary rate limit / abuse detection: start at 30 minutes and
+            # double on every repeat.
+            self._quarantine_seconds = max(
+                1800.0,
+                self._quarantine_seconds * 2 if self._quarantine_seconds else 1800.0,
+            )
+            wait = self._quarantine_seconds
+        else:
+            self._quarantine_seconds = 0.0
+
+        wait = min(max(wait, 1.0), 86400.0)
         self.backoff_until = now + wait
         self._blocked_until = now + wait
         return wait

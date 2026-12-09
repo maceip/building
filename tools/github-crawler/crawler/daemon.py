@@ -314,9 +314,14 @@ class CrawlerDaemon:
 
             if self._stop:
                 break
-            # Sleep in slices so a stop signal is honoured promptly, and with
-            # a little jitter so restarts do not line up.
-            deadline = time.time() + jitter(self.config.tick_interval)
+            # Sleep in slices so a stop signal is honoured promptly. The
+            # interval is drawn from a RANGE, not a fixed value, so the
+            # daemon never settles into a metronomic rhythm over days -
+            # a machine that does the same thing every 180 seconds for a
+            # month is a machine.
+            low = self.config.tick_interval
+            high = max(low, self.config.tick_interval_max)
+            deadline = time.time() + low + (high - low) * random.random()
             while not self._stop and time.time() < deadline:
                 time.sleep(min(5.0, max(0.0, deadline - time.time())))
 

@@ -91,10 +91,39 @@ of this size rounds down to nothing. So one request now yields roughly 150
 repositories instead of 8 - about **19x more graph per request** - while
 costing no more quota and running faster.
 
-That is why the crawl is fast enough to be worth leaving on, and why it can
-still stay far inside the limits. At the default budget the daemon spends
-about 750 requests an hour, which is 15% of the GraphQL bucket, and it is
-paced serially with a gap between calls, so it never looks like a scraper.
+### Looking like a person, not a scraper
+
+Batching made the crawl fast enough to be worth leaving on - and fast
+enough to be dangerous. GitHub's secondary rate limits are about
+*burstiness*, not just volume, and a machine that fires off 140 requests
+then sleeps for five minutes looks exactly like what it is. So the traffic
+is shaped like a person's:
+
+| | setting | why |
+| --- | --- | --- |
+| request gap | **random, 3-9 s** | a fixed interval is the clearest signature of a scraper |
+| burst pattern | 4 requests, then a 45 s pause | reading a few pages, then looking away |
+| tick interval | **random, 3-7 min** | never settles into a metronomic rhythm |
+| quiet hours | **2.9x slower** overnight | a machine that crawls at 3am exactly as fast as at 3pm gets noticed |
+| hourly budget | core 120, graphql 240 | 2-5% of each bucket |
+| daily ceiling | **2,500 requests, hard stop** | ~100/hour sustained; whatever the hourly numbers are tuned to, the day cannot run away |
+
+That ceiling is the real guarantee. The hourly budgets can be tuned up or
+down, but no combination of settings can take the account past 2,500
+requests in a day - about 100 an hour sustained, which is 2% of what
+GitHub would tolerate in a single hour. The count is read back from the
+audit trail on startup, so a restart cannot reset it.
+
+### Being blocked is worse than being slow
+
+If GitHub answers with a secondary limit - the one that means "this looks
+like an abusive client" - the crawler does not back off and retry. It goes
+**completely quiet for 30 minutes**, and doubles that every time it
+happens again. A primary limit (the hourly bucket is empty) is simply
+waited out, because it resets on GitHub's own schedule.
+
+Every request is also recorded, so the pattern is auditable:
+`sqlite3 index.db "SELECT ts, url, status FROM api_calls ORDER BY id DESC"`.
 
 The live cost is not only the quota: the per-request gap is what keeps the
 crawl polite, and a batched request is one gap instead of sixteen.

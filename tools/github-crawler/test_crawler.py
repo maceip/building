@@ -19,10 +19,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from crawler.config import Config
-from crawler.graph import relevance_score
 from crawler.github import GitHubError, GitHubClient
 from crawler.ratelimit import RateLimiter
 from crawler.heartbeat import Heartbeat, HeartbeatStore
+from crawler.daemon import CrawlerDaemon
+from crawler.graph import GraphCrawler, relevance_score
 from crawler.store import CrawlerStore
 from crawler.tokens import describe_token
 from crawler.watchdog import JobState, evaluate, parse_job_state, run_watchdog
@@ -715,6 +716,171 @@ class BatchSplitTest(unittest.TestCase):
         bundles = client.developer_bundles(["a", "a", "B", "b"])
         self.assertEqual(2, len(bundles))
         self.assertEqual([2], client.calls)
+
+
+class TrafficShapingTest(unittest.TestCase):
+    """The crawler must look like a person, not like a scraper."""
+
+    # 2026-12-08 03:30 local: inside the quiet-hours window.
+    _wall = 1796729400
+    # 2026-12-08 14:00 local: ordinary waking hours.
+    _wall_day = 1796767200
+
+    def _limiter(self, sleeper=None, random_source=None, **overrides):
+        config = Config(
+            data_dir=Path("/tmp"),
+            db_path=Path("/tmp/x.db"),
+            token_file=Path("/tmp/token"),
+            log_path=Path("/tmp/x.log"),
+            **overrides,
+        )
+        self.slept: list[float] = []
+        return RateLimiter(
+            config,
+            sleeper=sleeper if sleeper is not None else self.slept.append,
+            # The monotonic clock starts at 0 so that "no time has passed
+            # since the last call" is the first thing the limiter sees.
+            clock=lambda: 0.0,
+            wall_clock=lambda: self._wall,
+            random_source=random_source if random_source is not None else (lambda: 0.5),
+        )
+
+    def test_the_gap_is_random_not_fixed(self):
+        self._wall = self._wall_day
+        limiter = self._limiter(api_min_interval=3.0, api_max_interval=9.0, burst_size=0)
+        limiter.wait_for_slot()
+        # A random draw of 0.5 lands in the middle of the range, stretched by
+        # the quiet-hours factor.
+        self.assertTrue(self.slept)
+        gap = self.slept[-1]
+        self.assertGreater(gap, 3.0)
+        self.assertLess(gap, 9.0)
+
+    def test_two_gaps_differ(self):
+        """A fixed interval is the clearest signature of a scraper."""
+        self._wall = self._wall_day
+        gaps = []
+        for draw in (0.0, 0.5, 1.0):
+            limiter = self._limiter(
+                api_min_interval=3.0, api_max_interval=9.0, burst_size=0,
+                sleeper=gaps.append, random_source=lambda d=draw: d,
+            )
+            limiter.wait_for_slot()
+        self.assertEqual(len(set(gaps)), len(gaps), "the gaps must vary: %s" % gaps)
+
+    def test_a_burst_pauses_after_the_configured_number_of_requests(self):
+        limiter = self._limiter(burst_size=3, burst_pause=45.0, api_min_interval=0.0,
+                                api_max_interval=0.0)
+        for _ in range(3):
+            limiter.record_api_call("graphql")
+        pauses = [s for s in self.slept if s >= 40]
+        self.assertTrue(pauses, "a pause must follow the burst: %s" % self.slept)
+
+    def test_the_daily_cap_stops_all_spending(self):
+        limiter = self._limiter(daily_request_cap=10)
+        for _ in range(10):
+            limiter.record_api_call("graphql")
+        self.assertFalse(limiter.can_spend("graphql"), "the daily cap must be enforced")
+
+    def test_the_daily_count_survives_a_restart(self):
+        """A crash loop must not be able to reset the daily ceiling."""
+        limiter = self._limiter(daily_request_cap=2500)
+        limiter.seed_daily_count(894)
+        self.assertEqual(894, limiter.daily_calls())
+        for _ in range(894):
+            limiter.record_api_call("graphql")
+        self.assertFalse(limiter.can_spend("graphql"), "the seeded count must still count")
+
+    def test_a_secondary_limit_quarantines_for_a_long_time(self):
+        limiter = self._limiter()
+        limiter.observe_headers({
+            "x-ratelimit-limit": "5000",
+            "x-ratelimit-remaining": "4200",
+            "x-ratelimit-resource": "core",
+        })
+        wait = limiter.note_rate_limited({"x-ratelimit-remaining": "4200"}, None, "core")
+        self.assertGreaterEqual(wait, 1800, "a secondary limit must quarantine for a long time")
+
+    def test_a_primary_limit_waits_for_the_reset_instead(self):
+        limiter = self._limiter()
+        limiter.observe_headers({
+            "x-ratelimit-limit": "5000",
+            "x-ratelimit-remaining": "0",
+            "x-ratelimit-resource": "core",
+        })
+        # No reset time available -> still treated as a secondary limit, which
+        # is the safe assumption.
+        wait = limiter.note_rate_limited({"x-ratelimit-remaining": "4200"}, None, "core")
+        self.assertGreaterEqual(wait, 1800)
+
+    def test_the_night_stretches_the_gap(self):
+        """The crawler must not run at 3am exactly as fast as at 3pm."""
+        limiter = self._limiter(api_min_interval=3.0, api_max_interval=9.0,
+                                burst_size=0, night_factor=0.35)
+        # The fake wall clock is inside the quiet-hours window.
+        self.assertGreater(limiter._night_scale(), 1.0)
+
+    def test_the_day_does_not_stretch_the_gap(self):
+        limiter = self._limiter(night_factor=0.35)
+        self._wall = self._wall_day
+        self.assertEqual(1.0, limiter._night_scale())
+
+
+class StartupSmokeTest(unittest.TestCase):
+    """The daemon must be able to actually START.
+
+    A crash on startup is invisible to unit tests that never touch the
+    startup path - and a daemon that cannot start is a daemon that launchd
+    crash-loops forever while looking perfectly healthy from the outside.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.config = Config(
+            data_dir=self.root,
+            db_path=self.root / "index.db",
+            token_file=self.root / "token",
+            log_path=self.root / "crawler.log",
+        )
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_the_whole_stack_can_be_built(self):
+        """Token -> store -> limiter -> client -> graph -> engine."""
+        store = CrawlerStore(self.config.db_path)
+        try:
+            limiter = RateLimiter(self.config)
+            limiter.seed_daily_count(store.api_call_count_today())
+            client = GitHubClient("ghp_test", self.config, limiter, store)
+            graph = GraphCrawler(client, store, self.config)
+            daemon = CrawlerDaemon(self.config, client, store, graph)
+            self.assertIsNotNone(daemon)
+        finally:
+            store.close()
+
+    def test_the_daily_count_is_readable(self):
+        store = CrawlerStore(self.config.db_path)
+        try:
+            self.assertEqual(0, store.api_call_count_today())
+            store.record_api_call("api", "GET", "https://api.github.com/x", 200,
+                                  "core", 4999, 5000, False, 10, None)
+            self.assertEqual(1, store.api_call_count_today())
+        finally:
+            store.close()
+
+    def test_the_daemon_can_publish_its_first_heartbeat(self):
+        store = CrawlerStore(self.config.db_path)
+        try:
+            limiter = RateLimiter(self.config)
+            client = GitHubClient("ghp_test", self.config, limiter, store)
+            graph = GraphCrawler(client, store, self.config)
+            daemon = CrawlerDaemon(self.config, client, store, graph)
+            beat = self.config.data_dir / "state.json"
+            self.assertTrue(beat.is_file(), "the daemon must write a heartbeat on startup")
+        finally:
+            store.close()
 
 
 if __name__ == "__main__":

@@ -580,8 +580,17 @@ class CrawlerStore:
                 ),
             )
 
-    def api_call_count(self, since_minutes: int | None = None) -> int:
-        if since_minutes is None:
+    def api_call_count_today(self) -> int:
+        """Requests made since midnight UTC - the daily ceiling's baseline."""
+        midnight = time.strftime("%Y-%m-%dT00:00:00Z", time.gmtime())
+        return self.api_call_count(since_iso=midnight)
+
+    def api_call_count(self, since_minutes: int | None = None, since_iso: str | None = None) -> int:
+        if since_iso is not None:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM api_calls WHERE ts >= ?", (since_iso,)
+            ).fetchone()
+        elif since_minutes is None:
             row = self._conn.execute("SELECT COUNT(*) AS n FROM api_calls").fetchone()
         else:
             cutoff = time.time() - since_minutes * 60

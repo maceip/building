@@ -84,13 +84,22 @@ class Config:
     graphql_url: str = "https://api.github.com/graphql"
 
     # --- Pacing -----------------------------------------------------------
-    # Minimum wall-clock gap between two outbound API calls. This is the
-    # single knob that makes the crawler "slow" in the human sense: the
-    # daemon still finishes a useful unit of work every few minutes, but it
-    # never looks like a scraper from the outside.
-    api_min_interval: float = 1.5
+    # Minimum wall-clock gap between two outbound API calls, and the range
+    # the actual gap is drawn from.
+    #
+    # The gap is RANDOM on purpose. A fixed interval is the clearest
+    # possible signature of a scraper, and GitHub's secondary rate limits
+    # are explicitly about burstiness, not just volume. Real people click at
+    # irregular intervals, so this does too: the daemon waits between
+    # `api_min_interval` and `api_max_interval`, drawn afresh each time.
+    api_min_interval: float = 3.0
+    api_max_interval: float = 9.0
     # Sleep between two HTTP calls that are *not* API calls (trending HTML).
-    web_min_interval: float = 8.0
+    web_min_interval: float = 30.0
+    # After this many consecutive requests, pause for `burst_pause` seconds
+    # before carrying on - the "read a few pages, then look away" pattern.
+    burst_size: int = 4
+    burst_pause: float = 45.0
 
     # --- Budgets ----------------------------------------------------------
     # Fraction of each GitHub bucket we allow ourselves. The authenticated
@@ -99,15 +108,32 @@ class Config:
     # the larger share: 900/hour is 18% of the quota, which leaves the
     # account comfortably usable for everything else - the IDE app, CI and
     # git pushes all share the same token.
-    core_budget_per_hour: int = 300
-    graphql_budget_per_hour: int = 900
-    search_budget_per_minute: int = 4
-    search_budget_per_hour: int = 400
-    # Hard ceiling for a single tick, so one slow hour cannot spend a day.
-    max_calls_per_tick: int = 25
+    core_budget_per_hour: int = 120
+    graphql_budget_per_hour: int = 240
+    search_budget_per_minute: int = 2
+    search_budget_per_hour: int = 200
+    # A hard ceiling for the whole calendar day, on top of the hourly ones.
+    # This is the backstop that guarantees the account can never be pushed
+    # anywhere near a secondary rate limit, no matter how the hourly
+    # budgets are tuned. 2500 a day is about 100 an hour sustained, which
+    # is 2% of the 5000/hour quota spread over a whole day.
+    #
+    # The count is read back from the audit trail on startup, so a restart
+    # (or a crash loop) cannot reset it.
+    daily_request_cap: int = 2500
+    # Hard ceiling for a single tick, so one tick cannot spend an hour.
+    max_calls_per_tick: int = 6
     # Seconds between ticks. The per-tick ceiling and this interval together
-    # set the sustained rate: 25 requests every 120s is 750/hour.
-    tick_interval: int = 120
+    # set the sustained rate: 6 requests every 180s is 120/hour.
+    tick_interval: int = 180
+    # The tick interval is drawn from a range, not a fixed value, so the
+    # daemon does not keep a metronomic rhythm over days.
+    tick_interval_max: int = 420
+    # How much slower the crawler goes during the small hours. A machine
+    # that never sleeps is the thing that gets noticed.
+    night_factor: float = 0.35
+    night_start_hour: int = 1
+    night_end_hour: int = 7
 
     # --- Work selection ---------------------------------------------------
     # How many developers to fetch in ONE GraphQL request. GitHub prices
@@ -160,12 +186,16 @@ class Config:
             api_base=_env("API_BASE", "https://api.github.com").rstrip("/"),
             web_base=_env("WEB_BASE", "https://github.com").rstrip("/"),
             graphql_url=_env("GRAPHQL_URL", "https://api.github.com/graphql"),
-            api_min_interval=_env_float("API_MIN_INTERVAL", 1.5),
-            web_min_interval=_env_float("WEB_MIN_INTERVAL", 8.0),
-            core_budget_per_hour=_env_int("CORE_BUDGET_PER_HOUR", 300),
-            graphql_budget_per_hour=_env_int("GRAPHQL_BUDGET_PER_HOUR", 900),
-            search_budget_per_minute=_env_int("SEARCH_BUDGET_PER_MINUTE", 4),
-            search_budget_per_hour=_env_int("SEARCH_BUDGET_PER_HOUR", 400),
+            api_min_interval=_env_float("API_MIN_INTERVAL", 3.0),
+            api_max_interval=_env_float("API_MAX_INTERVAL", 9.0),
+            web_min_interval=_env_float("WEB_MIN_INTERVAL", 30.0),
+            burst_size=_env_int("BURST_SIZE", 4),
+            burst_pause=_env_float("BURST_PAUSE", 45.0),
+            core_budget_per_hour=_env_int("CORE_BUDGET_PER_HOUR", 120),
+            graphql_budget_per_hour=_env_int("GRAPHQL_BUDGET_PER_HOUR", 240),
+            search_budget_per_minute=_env_int("SEARCH_BUDGET_PER_MINUTE", 2),
+            search_budget_per_hour=_env_int("SEARCH_BUDGET_PER_HOUR", 200),
+            daily_request_cap=_env_int("DAILY_REQUEST_CAP", 2500),
 
             trending_interval=_env_int("TRENDING_INTERVAL", 2700),
             trending_languages=languages or DEFAULT_LANGUAGES,
@@ -175,8 +205,9 @@ class Config:
             graph_max_depth=_env_int("GRAPH_MAX_DEPTH", 2),
             peer_fetch_count=_env_int("PEER_FETCH_COUNT", 6),
             graph_batch_size=_env_int("GRAPH_BATCH_SIZE", 12),
-            max_calls_per_tick=_env_int("MAX_CALLS_PER_TICK", 25),
-            tick_interval=_env_int("TICK_INTERVAL", 120),
+            max_calls_per_tick=_env_int("MAX_CALLS_PER_TICK", 6),
+            tick_interval=_env_int("TICK_INTERVAL", 180),
+            tick_interval_max=_env_int("TICK_INTERVAL_MAX", 420),
             network_failure_limit=_env_int("NETWORK_FAILURE_LIMIT", 3),
             per_page=_env_int("PER_PAGE", 30),
             min_stars=_env_int("MIN_STARS", 10),

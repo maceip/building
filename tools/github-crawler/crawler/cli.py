@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from .config import Config
@@ -45,6 +46,12 @@ def _record_fatal(config: Config, message: str) -> None:
     The watchdog would notice the crash loop a few minutes later. This says
     so at once: the heartbeat records the error and a notification goes out
     with the reason, so the user does not have to go looking for it.
+
+    The notification is rate limited, though. launchd restarts a crashing
+    daemon every 30 seconds, and a notification every 30 seconds is its own
+    kind of failure - the heartbeat and the alert log always get the record,
+    but the banner is shown at most once every 15 minutes for the same
+    error.
     """
     try:
         store = HeartbeatStore(config.data_dir)
@@ -58,6 +65,19 @@ def _record_fatal(config: Config, message: str) -> None:
         )
     except Exception:
         pass
+
+    stamp = config.data_dir / "last-fatal-notice"
+    now = time.time()
+    try:
+        previous = float(stamp.read_text(encoding="utf-8").strip() or 0)
+    except (OSError, ValueError):
+        previous = 0.0
+    if now - previous < FATAL_NOTICE_COOLDOWN:
+        return
+    try:
+        stamp.write_text(str(now), encoding="utf-8")
+    except OSError:
+        pass
     try:
         Notifier(log_dir=DEFAULT_LOG_DIR).send(
             Alert(kind="FATAL", message=f"The GitHub crawler failed to start: {message}")
@@ -70,9 +90,16 @@ def _build_stack(config: Config, logger=None):
     token, source = resolve_token(config.token_file)
     store = CrawlerStore(config.db_path)
     limiter = RateLimiter(config)
+    # Carry the day's request count across a restart, so the daily ceiling
+    # cannot be reset by crashing.
+    limiter.seed_daily_count(store.api_call_count_today())
     client = GitHubClient(token, config, limiter, store, logger=logger)
     graph = GraphCrawler(client, store, config, logger=logger)
     return token, source, store, limiter, client, graph
+
+
+# A crashing daemon is restarted every 30 seconds; do not banner-spam.
+FATAL_NOTICE_COOLDOWN = 900.0
 
 
 def _print(obj) -> None:
