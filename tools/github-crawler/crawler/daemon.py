@@ -293,6 +293,7 @@ class CrawlerDaemon:
                 self.heartbeat.status = "running"
                 self.heartbeat.consecutive_errors = 0
                 self.heartbeat.last_error = None
+                self.heartbeat.cycles += 1
                 self.heartbeat.last_cycle_finished_at = utc_now()
                 self._publish_heartbeat()
 
