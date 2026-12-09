@@ -63,20 +63,37 @@ login.
 A second instance would put a second icon in the menu bar with no way to
 tell which one is real, so the app refuses to start twice:
 
-* it takes a PID lock at `<data_dir>/menu.lock` during startup;
-* if the lock names a process that is still alive, the new instance logs
-  `another instance already owns the menu bar` and exits;
-* if the lock is stale - the owner was killed or crashed - it is taken
-  over;
-* the lock is released on a clean exit.
+* it takes an exclusive kernel lock (`flock`) on `<data_dir>/menu.lock`
+  during startup, and holds the descriptor for the life of the process;
+* `flock` is atomic, so two launches cannot both win, however close
+  together they are and however they were started;
+* the kernel drops the lock when the process dies, however it dies, so
+  there is no stale lock to detect and no takeover path to get wrong;
+* a launch that finds the lock held waits up to three seconds - a restart
+  starts the new process while the old one is still tearing down - and then
+  logs `another instance already owns the menu bar` and exits;
+* on the way out the app removes its status item explicitly, so a quit
+  cannot leave an icon behind.
 
-A PID lock is used rather than
+A file lock is used rather than
 `NSRunningApplication.runningApplications(withBundleIdentifier:)`, because
 an app started straight from `Contents/MacOS` is not registered with
 LaunchServices and would not be visible that way.
 
-For the same reason the app should be started through LaunchServices
-(`open -g`), which is what the launchd agent does.
+The lock file is never unlinked: unlinking a locked file lets a second
+instance lock a different inode and run alongside the first. The PID
+written inside it is diagnostic only; the kernel lock decides.
+
+Two more rules keep the menu bar honest:
+
+* `install.sh` deletes the build copy after installing, so only
+  `~/Applications/GitHubCrawler.app` exists on disk. A second bundle is a
+  second LaunchServices identity, and a launch from it is how a second icon
+  gets in.
+* `install.sh` ends by asserting that exactly one instance is running, and
+  fails loudly otherwise. `--verify` re-runs that check and `--purge` kills
+  every instance and restarts the menu bar host, which is the only way to
+  drop an icon left behind by a process that was killed rather than quit.
 
 ## Where the state comes from
 
