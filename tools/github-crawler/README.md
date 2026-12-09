@@ -74,7 +74,30 @@ On top of that:
   following list are fetched in **one** GraphQL request instead of three REST
   requests, so a 2-hop traversal costs a third of what it would otherwise.
 
-In practice the daemon uses well under 2% of the hourly quota.
+### The batched GraphQL trick
+
+The single biggest lever on throughput is **how many developers one request
+covers**. Fetching them one at a time costs one request each; fetching them
+with an aliased query costs one request for all of them. Measured against
+the live API with identical fields:
+
+| | GraphQL points | wall clock |
+| --- | --- | --- |
+| 16 developers, one request | **0** | 4.5 s |
+| 16 developers, one each | 4 | 12.8 s |
+
+GitHub prices GraphQL by the number of nodes requested, and an aliased query
+of this size rounds down to nothing. So one request now yields roughly 150
+repositories instead of 8 - about **19x more graph per request** - while
+costing no more quota and running faster.
+
+That is why the crawl is fast enough to be worth leaving on, and why it can
+still stay far inside the limits. At the default budget the daemon spends
+about 750 requests an hour, which is 15% of the GraphQL bucket, and it is
+paced serially with a gap between calls, so it never looks like a scraper.
+
+The live cost is not only the quota: the per-request gap is what keeps the
+crawl polite, and a batched request is one gap instead of sixteen.
 
 ## Install
 
@@ -121,6 +144,25 @@ python3 main.py token
 python3 main.py doctor          # verify token, API and trending access
 ```
 
+## Merging the phone's index into the laptop's
+
+Both crawlers write the same schema, so the two indexes can be folded
+together:
+
+```sh
+# on the phone
+adb shell "run-as dev.ide.crawler cat databases/crawler-index.db" > phone.db
+adb shell "run-as dev.ide.crawler cat databases/crawler-index.db-wal" > phone.db-wal
+
+# on the laptop
+python3 main.py merge ./phone.db
+```
+
+The merge upserts: a repository keeps the **higher** star and fork count and
+the **earliest** first-seen date, history snapshots are de-duplicated on
+(slug, observed_at), and only **new** edges are added. Nothing is lost and
+nothing is double counted.
+
 ## The local index
 
 SQLite at `~/Library/Application Support/building-crawler/index.db` (WAL mode).
@@ -163,6 +205,39 @@ To crawl noticeably slower, raise `CRAWLER_API_MIN_INTERVAL` and lower
 `CRAWLER_MAX_CALLS_PER_CYCLE`. To crawl faster (still safely), raise the
 budgets - but keep `core`/`graphql` under ~1000/hour.
 
+## The menu bar status app
+
+`install.sh` also builds and installs a small native AppKit app that puts a
+status indicator in the macOS menu bar, so you can see at a glance whether
+the crawler is working without opening a terminal:
+
+* **green** - running and healthy
+* **orange** - running but a cycle failed recently
+* **red** - running but failing repeatedly
+* **grey** - not running
+
+The menu shows the live index size, the cycle count and the last error, and
+gives you **Start crawling**, **Stop crawling** and **Run one cycle now**
+(which drops a `run-now` file the daemon picks up - it never starts a second
+daemon).
+
+It is built straight with `swiftc`, no Xcode project and no package
+manager:
+
+```sh
+bash tools/github-crawler/menu/build.sh
+```
+
+**Exactly one instance may own the menu bar.** A second one would put a
+second icon up there with no way to tell which is the real one, so the app
+takes a PID lock in `<data_dir>/menu.lock` at startup: if the lock names a
+process that is still alive, the new instance logs it and exits; if the
+lock is stale (a crash, a kill), it is taken over. The app is also launched
+through LaunchServices (`open -g`) rather than by running the binary
+directly, which is what keeps macOS's own bookkeeping straight.
+
+See `menu/README.md` for the details.
+
 ## When something goes wrong
 
 `launchd` will happily restart a crashing daemon forever, every 30 seconds,
@@ -188,10 +263,19 @@ daemon does not go alone - a second agent, the **watchdog**, watches it.
 | `NOT_RUNNING` | the job is not loaded at all |
 | `STALLED` | the process is alive but has not finished a cycle in 90 minutes - alive but wedged |
 | `NO_HEARTBEAT` | the process is running but never reported a heartbeat |
+| `FAILING` | the process is alive but its cycles keep failing - a broken DNS resolver, a revoked token |
 
 The crawler writes a heartbeat (`state.json`) on every cycle, which is what
 separates *alive* from *alive and working*. A process-liveness check cannot
 tell those apart.
+
+The heartbeat also records a **monotonic** timestamp, and that is what keeps
+a closed laptop from looking like a broken daemon. On macOS the monotonic
+clock stops during system sleep, so the watchdog measures the heartbeat
+against *awake* time: a machine that was shut for eight hours looks
+exactly as healthy as one that never slept. Without this the watchdog fires
+a false `STALLED` alert every time you close the lid - it did, twice, before
+this was fixed.
 
 ### Where you get told
 
@@ -249,8 +333,9 @@ the last error:
 python3 tools/github-crawler/test_crawler.py
 ```
 
-44 offline tests: the trending parser against captured GitHub markup, the
+54 offline tests: the trending parser against captured GitHub markup, the
 relevance scoring against the Kotlin weights, the rate limiter with a fake
-clock, the store against a temporary database, and the watchdog's detection
-logic - baseline handling, crash-loop detection, the alert cooldown and the
-off switches. No network access needed. Verified on Python 3.9 and 3.14.
+clock, the store against a temporary database, the index merge, and the
+watchdog's detection logic - baseline handling, crash-loop detection,
+sleep-versus-stall, failing cycles, the alert cooldown and the off switches.
+No network access needed. Verified on Python 3.9 and 3.14.

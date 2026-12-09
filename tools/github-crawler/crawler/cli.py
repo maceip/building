@@ -269,6 +269,31 @@ def cmd_doctor(args, config: Config) -> int:
     return 0
 
 
+def cmd_merge(args, config: Config) -> int:
+    """Fold another crawler's index into this one.
+
+    Both crawlers write the same schema, so the phone's index can be
+    merged into the laptop's: repositories keep the higher star count and
+    the earliest first-seen date, history snapshots are de-duplicated, and
+    only new edges are added.
+    """
+    store = CrawlerStore(config.db_path)
+    try:
+        before = store.graph_stats()
+        counts = store.merge_index(Path(args.index), dry_run=args.dry_run)
+        after = store.graph_stats()
+        _print({
+            "dry_run": args.dry_run,
+            "source": str(args.index),
+            "merged_rows": counts,
+            "before": before,
+            "after": after,
+        })
+        return 0
+    finally:
+        store.close()
+
+
 def cmd_watchdog(args, config: Config) -> int:
     """Run one watchdog pass: detect a crash loop, a dead job or a stall."""
     alert = run_watchdog(
@@ -361,6 +386,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doctor = sub.add_parser("doctor", help="verify token, API and trending access")
     p_doctor.set_defaults(func=cmd_doctor)
+
+    p_merge = sub.add_parser("merge", help="merge another crawler's index into this one")
+    p_merge.add_argument("index", help="path to the other crawler's index.db")
+    p_merge.add_argument("--dry-run", action="store_true")
+    p_merge.set_defaults(func=cmd_merge)
 
     p_health = sub.add_parser("health", help="show whether the daemon is alive and working")
     p_health.set_defaults(func=cmd_health)

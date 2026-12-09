@@ -41,8 +41,12 @@ DEFAULT_LOG_DIR = Path.home() / "Library" / "Logs" / "building-crawler"
 
 # A crash loop is this many restarts inside one watchdog interval.
 CRASH_LOOP_THRESHOLD = 3
-# The heartbeat is stale after this many seconds without a cycle.
+# The heartbeat is stale after this many AWAKE seconds without a cycle.
+# Measured on the sleep-exclusive monotonic clock, so closing the laptop
+# does not trigger it.
 STALE_AFTER_SECONDS = 5400  # 90 minutes; the cycle interval is 45 minutes.
+# Consecutive failed cycles before the crawler counts as failing.
+FAILING_AFTER_ERRORS = 3
 # Do not repeat the same alert more often than this.
 ALERT_COOLDOWN_SECONDS = 3600
 
@@ -129,8 +133,15 @@ def evaluate(
     runs_delta: int,
     stale_after: int = STALE_AFTER_SECONDS,
     log_dir: Path = DEFAULT_LOG_DIR,
+    awake_age: float | None = None,
+    failing_after: int = FAILING_AFTER_ERRORS,
 ) -> Alert | None:
-    """Decide whether the crawler needs attention. Pure, so it is testable."""
+    """Decide whether the crawler needs attention. Pure, so it is testable.
+
+    ``heartbeat_age`` is wall-clock seconds since the last heartbeat;
+    ``awake_age`` is the same interval measured on the sleep-exclusive
+    monotonic clock, so a closed laptop does not look like a stall.
+    """
     if not job.loaded:
         return Alert(
             "NOT_RUNNING",
@@ -162,10 +173,25 @@ def evaluate(
             f"It may be wedged before its first cycle finished. See {log_dir}/crawler.err.log",
         )
 
-    if heartbeat_age is not None and heartbeat_age > stale_after:
+    # The daemon is alive but its cycles keep failing - a broken DNS
+    # resolver, a revoked token, a full disk. launchd sees nothing wrong
+    # (the process never exits), so without this the crawler can fail every
+    # few minutes for days in silence.
+    if heartbeat.consecutive_errors >= failing_after:
+        return Alert(
+            "FAILING",
+            f"The GitHub crawler has failed {heartbeat.consecutive_errors} cycles in a row.",
+            f"Last error: {heartbeat.last_error or 'unknown'}. See {log_dir}/crawler.err.log",
+        )
+
+    # Staleness is judged on the AWAKE clock: if the laptop was closed the
+    # wall-clock age is large but the awake age is not, and that is not an
+    # incident.
+    effective_age = awake_age if awake_age is not None else heartbeat_age
+    if effective_age is not None and effective_age > stale_after:
         return Alert(
             "STALLED",
-            f"The GitHub crawler has not completed a cycle in {int(heartbeat_age // 60)} minutes.",
+            f"The GitHub crawler has not completed a cycle in {int(effective_age // 60)} minutes.",
             f"It is alive but not working. See {log_dir}/crawler.err.log",
         )
 
@@ -293,6 +319,7 @@ def run_watchdog(
     store = HeartbeatStore(data_dir)
     heartbeat = store.read()
     age = store.age_seconds()
+    awake_age = store.awake_age_seconds()
 
     if job is None:
         job = read_job_state(label)
@@ -310,7 +337,9 @@ def run_watchdog(
     last_alert_kind = previous.get("last_alert_kind", "")
     now = time.time()
 
-    alert = evaluate(job, heartbeat, age, runs_delta, log_dir=log_dir)
+    alert = evaluate(
+        job, heartbeat, age, runs_delta, log_dir=log_dir, awake_age=awake_age
+    )
 
     # A deliberate stop is not an incident.
     if alert is not None and alert.kind in ("NOT_RUNNING", "EXITED") and intentionally_stopped(data_dir):
@@ -338,6 +367,7 @@ def run_watchdog(
             "last_alert_kind": alert.kind if (alert is not None and not alert.suppressed) else last_alert_kind,
             "last_check_at": now,
             "heartbeat_age": age,
+            "awake_age": awake_age,
         }
     )
 

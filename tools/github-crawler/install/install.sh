@@ -13,6 +13,7 @@ set -eu
 
 LABEL="com.building.crawler"
 WATCHDOG_LABEL="com.building.crawler.watchdog"
+MENU_LABEL="com.building.crawler.menu"
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOOL_DIR=$(dirname "$HERE")
 REPO_DIR=$(dirname "$(dirname "$TOOL_DIR")")
@@ -21,6 +22,8 @@ DATA_DIR="${CRAWLER_DATA_DIR:-$HOME/Library/Application Support/building-crawler
 LOG_DIR="${CRAWLER_LOG_DIR:-$HOME/Library/Logs/building-crawler}"
 PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
 WATCHDOG_PLIST="$HOME/Library/LaunchAgents/${WATCHDOG_LABEL}.plist"
+MENU_PLIST="$HOME/Library/LaunchAgents/${MENU_LABEL}.plist"
+MENU_APP="$HOME/Applications/GitHubCrawler.app"
 MARKER_STOPPED="${DATA_DIR}/stopped-intentionally"
 MARKER_DISABLED="${DATA_DIR}/alerts-disabled"
 TOKEN_FILE="${DATA_DIR}/token"
@@ -49,6 +52,64 @@ materialise_token() {
     return 1
 }
 
+
+build_menu_app() {
+    # The menu bar status app is a small native AppKit app built straight
+    # with swiftc - no Xcode project, no package manager.
+    if ! command -v swiftc >/dev/null 2>&1; then
+        echo "swiftc not found - skipping the menu bar app" >&2
+        return 1
+    fi
+    if bash "${TOOL_DIR}/menu/build.sh" >/dev/null 2>&1; then
+        echo "built the menu bar app"
+    else
+        echo "the menu bar app failed to build - see tools/github-crawler/menu/README.md" >&2
+        return 1
+    fi
+    mkdir -p "$HOME/Applications"
+    rm -rf "$MENU_APP"
+    cp -R "${TOOL_DIR}/menu/build/GitHubCrawler.app" "$MENU_APP"
+    echo "installed ${MENU_APP}"
+}
+
+write_menu_plist() {
+    mkdir -p "$HOME/Library/LaunchAgents"
+    cat > "$MENU_PLIST" <<PLIST_EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>${MENU_LABEL}</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/open</string>
+        <string>-g</string>
+        <string>${MENU_APP}</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>
+PLIST_EOF
+    chmod 600 "$MENU_PLIST"
+    echo "wrote ${MENU_PLIST}"
+}
+
+start_menu_app() {
+    bootstrap_with_retry "${MENU_LABEL}" "$MENU_PLIST" "${MENU_LABEL}"
+}
+
 stop_agent() {
     if launchctl bootout "gui/$(id -u)/${LABEL}" 2>/dev/null; then
         echo "stopped ${LABEL}"
@@ -59,6 +120,11 @@ stop_agent() {
         echo "stopped ${WATCHDOG_LABEL}"
     else
         echo "${WATCHDOG_LABEL} was not running"
+    fi
+    if launchctl bootout "gui/$(id -u)/${MENU_LABEL}" 2>/dev/null; then
+        echo "stopped ${MENU_LABEL}"
+    else
+        echo "${MENU_LABEL} was not running"
     fi
 }
 
@@ -169,30 +235,36 @@ PLIST_EOF
 }
 
 start_watchdog() {
-    launchctl bootout "gui/$(id -u)/${WATCHDOG_LABEL}" 2>/dev/null || true
-    if launchctl bootstrap "gui/$(id -u)" "$WATCHDOG_PLIST" 2>/dev/null; then
-        echo "started ${WATCHDOG_LABEL}"
-    else
-        echo "failed to start ${WATCHDOG_LABEL}; try: launchctl bootstrap gui/$(id -u) ${WATCHDOG_PLIST}" >&2
-        return 1
-    fi
+    bootstrap_with_retry "${WATCHDOG_LABEL}" "$WATCHDOG_PLIST" "${WATCHDOG_LABEL}"
+}
+
+# bootout leaves the job tearing down for a moment, and bootstrapping in
+# that window fails with an I/O error. Retry until the old job is really
+# gone.
+bootstrap_with_retry() {
+    local target="$1" plist="$2" label="$3"
+    launchctl bootout "gui/$(id -u)/${target}" 2>/dev/null || true
+    local attempt=0
+    while [ "${attempt}" -lt 10 ]; do
+        if launchctl bootstrap "gui/$(id -u)" "${plist}" 2>/dev/null; then
+            echo "started ${label}"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 2
+    done
+    echo "failed to start ${label}; try: launchctl bootstrap gui/$(id -u) ${plist}" >&2
+    return 1
 }
 
 start_agent() {
-    # bootout first so a reinstall replaces cleanly instead of erroring.
-    launchctl bootout "gui/$(id -u)/${LABEL}" 2>/dev/null || true
-    if launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null; then
-        echo "started ${LABEL}"
-    else
-        echo "failed to start ${LABEL}; try: launchctl bootstrap gui/$(id -u) ${PLIST}" >&2
-        return 1
-    fi
+    bootstrap_with_retry "${LABEL}" "$PLIST" "${LABEL}"
 }
 
 case "${1:-install}" in
     --stop|stop)
         stop_agent
-        rm -f "$PLIST" "$WATCHDOG_PLIST"
+        rm -f "$PLIST" "$WATCHDOG_PLIST" "$MENU_PLIST"
         # Tell the watchdog this was deliberate, so it does not raise an
         # incident for a service the operator asked to stop.
         mkdir -p "$DATA_DIR"
@@ -206,6 +278,10 @@ case "${1:-install}" in
         rm -f "$MARKER_STOPPED"
         start_agent
         start_watchdog
+        if build_menu_app; then
+            write_menu_plist
+            start_menu_app
+        fi
         echo
         echo "data:  ${DATA_DIR}"
         echo "logs:  ${LOG_DIR}"

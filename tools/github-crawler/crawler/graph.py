@@ -129,26 +129,81 @@ class GraphCrawler:
             self.log = lambda m: logger.info(m)
 
     # ------------------------------------------------------------------
-    def expand_developer(self, login: str, depth: int = 2) -> dict[str, Any]:
-        """Expand one developer and (optionally) their follow graph.
+    def expand_developers(self, logins: list[str], depth: int = 2) -> dict[str, Any]:
+        """Expand several developers with ONE GraphQL request.
 
-        One GraphQL request yields the developer's repositories, starred
-        repositories and following list, which is three times cheaper than
-        the equivalent REST calls.
+        Batching is the difference between a crawler that barely moves and
+        one that does not: the same twelve developers cost one request
+        instead of twelve, and GitHub prices the aliased query at zero
+        points where the separate queries cost two or three.
         """
-        login = login.lower()
-        summary = {"login": login, "repos": 0, "starred": 0, "following": 0, "edges": 0}
+        summary = {"developers": 0, "repos": 0, "starred": 0, "following": 0, "edges": 0}
+        if not logins:
+            return summary
 
-        bundle = self.client.developer_bundle(
-            login,
+        bundles = self.client.developer_bundles(
+            logins,
             repo_count=self.config.peer_fetch_count,
             star_count=self.config.peer_fetch_count,
             follow_count=self.config.peer_fetch_count,
         )
-        if not bundle:
-            self.log(f"  developer {login}: no data")
+        if not bundles:
             return summary
 
+        peers_to_expand: list[str] = []
+        for login, bundle in bundles.items():
+            summary["edges"] += self._record_bundle(login, bundle, "SAME_AUTHOR", "AUTHOR_STARRED")
+            summary["developers"] += 1
+            summary["repos"] += len(bundle["repos"])
+            summary["starred"] += len(bundle["starred"])
+            summary["following"] += len(bundle["following"])
+            if depth > 1:
+                peers_to_expand.extend(
+                    bundle["following"][: max(1, self.config.peer_fetch_count // 2)]
+                )
+
+        # Second hop: expand the peers in ONE more batched request, not one
+        # request each.
+        if peers_to_expand:
+            unique_peers = list(dict.fromkeys(peers_to_expand))[: self.config.graph_batch_size]
+            peer_bundles = self.client.developer_bundles(
+                unique_peers,
+                repo_count=max(2, self.config.peer_fetch_count // 2),
+                star_count=max(2, self.config.peer_fetch_count // 2),
+                follow_count=2,
+            )
+            for peer, bundle in peer_bundles.items():
+                summary["edges"] += self._record_bundle(peer, bundle, "FOLLOWED_PEER", "PEER_STARRED")
+
+        self.log(
+            f"  expanded {summary['developers']} developers: +{summary['repos']} repos, "
+            f"+{summary['starred']} stars, +{summary['following']} follows, +{summary['edges']} edges"
+        )
+        return summary
+
+    def expand_developer(self, login: str, depth: int = 2) -> dict[str, Any]:
+        """Expand one developer (the single-developer path)."""
+        result = self.expand_developers([login], depth=depth)
+        return {
+            "login": login.lower(),
+            "repos": result["repos"],
+            "starred": result["starred"],
+            "following": result["following"],
+            "edges": result["edges"],
+        }
+
+    def _record_bundle(
+        self,
+        login: str,
+        bundle: dict,
+        authored_weight: str,
+        starred_weight: str,
+    ) -> int:
+        """Record one developer's repositories, stars and follows.
+
+        Returns the number of NEW edges created.
+        """
+        edges = 0
         developer = bundle["developer"]
         developer["login"] = login
         self.store.upsert_developer(developer)
@@ -159,11 +214,10 @@ class GraphCrawler:
             self._record_repo(repo, source="graph")
             if self.store.add_edge(
                 "developer", login, "repo", repo["slug"], RELATION_AUTHORED,
-                relevance=CONNECTION_WEIGHTS["SAME_AUTHOR"],
+                relevance=CONNECTION_WEIGHTS[authored_weight],
                 reason="Other Work by Author",
             ):
-                summary["edges"] += 1
-            summary["repos"] += 1
+                edges += 1
 
         for repo in bundle["starred"]:
             if not repo["slug"]:
@@ -171,11 +225,10 @@ class GraphCrawler:
             self._record_repo(repo, source="graph")
             if self.store.add_edge(
                 "developer", login, "repo", repo["slug"], RELATION_STARRED,
-                relevance=CONNECTION_WEIGHTS["AUTHOR_STARRED"],
+                relevance=CONNECTION_WEIGHTS[starred_weight],
                 reason="Starred by Author",
             ):
-                summary["edges"] += 1
-            summary["starred"] += 1
+                edges += 1
 
         for followed in bundle["following"]:
             if self.store.add_edge(
@@ -183,54 +236,13 @@ class GraphCrawler:
                 relevance=CONNECTION_WEIGHTS["FOLLOWED_PEER"],
                 reason="Built by Author's Trusted Peer",
             ):
-                summary["edges"] += 1
+                edges += 1
             # Seed the followed account as a developer node so it becomes part
             # of the frontier and gets expanded on a later cycle. Without this
             # the traversal never reaches a second hop.
             self.store.upsert_developer({"login": followed})
-            summary["following"] += 1
 
-        # Second hop: expand a small number of the followed peers.
-        if depth > 1:
-            peers = bundle["following"][: max(1, self.config.peer_fetch_count // 2)]
-            for peer in peers:
-                peer_bundle = self.client.developer_bundle(
-                    peer,
-                    repo_count=max(2, self.config.peer_fetch_count // 2),
-                    star_count=max(2, self.config.peer_fetch_count // 2),
-                    follow_count=2,
-                )
-                if not peer_bundle:
-                    continue
-                peer_dev = peer_bundle["developer"]
-                peer_dev["login"] = peer
-                self.store.upsert_developer(peer_dev)
-                for repo in peer_bundle["repos"]:
-                    if not repo["slug"]:
-                        continue
-                    self._record_repo(repo, source="graph")
-                    if self.store.add_edge(
-                        "developer", peer, "repo", repo["slug"], RELATION_AUTHORED,
-                        relevance=CONNECTION_WEIGHTS["FOLLOWED_PEER"],
-                        reason="Built by Author's Trusted Peer",
-                    ):
-                        summary["edges"] += 1
-                for repo in peer_bundle["starred"]:
-                    if not repo["slug"]:
-                        continue
-                    self._record_repo(repo, source="graph")
-                    if self.store.add_edge(
-                        "developer", peer, "repo", repo["slug"], RELATION_STARRED,
-                        relevance=CONNECTION_WEIGHTS["PEER_STARRED"],
-                        reason="Starred by Followed Peer",
-                    ):
-                        summary["edges"] += 1
-
-        self.log(
-            f"  developer {login}: +{summary['repos']} repos, +{summary['starred']} stars, "
-            f"+{summary['following']} follows, +{summary['edges']} edges"
-        )
-        return summary
+        return edges
 
     # ------------------------------------------------------------------
     def expand_trending_repo(self, record: dict, depth: int = 2) -> dict:

@@ -94,16 +94,35 @@ class Config:
 
     # --- Budgets ----------------------------------------------------------
     # Fraction of each GitHub bucket we allow ourselves. The authenticated
-    # core/graphql buckets are 5000/hour; staying under 15% leaves the
-    # account usable for everything else (the IDE app, CI, git pushes).
-    core_budget_per_hour: int = 600
-    graphql_budget_per_hour: int = 600
+    # core/graphql buckets are 5000/hour. The GraphQL bucket does almost all
+    # the work now (one batched request covers many developers), so it gets
+    # the larger share: 900/hour is 18% of the quota, which leaves the
+    # account comfortably usable for everything else - the IDE app, CI and
+    # git pushes all share the same token.
+    core_budget_per_hour: int = 300
+    graphql_budget_per_hour: int = 900
     search_budget_per_minute: int = 4
     search_budget_per_hour: int = 400
-    # Hard ceiling for a single cycle, so one slow hour cannot spend a day.
-    max_calls_per_cycle: int = 60
+    # Hard ceiling for a single tick, so one slow hour cannot spend a day.
+    max_calls_per_tick: int = 25
+    # Seconds between ticks. The per-tick ceiling and this interval together
+    # set the sustained rate: 25 requests every 120s is 750/hour.
+    tick_interval: int = 120
 
     # --- Work selection ---------------------------------------------------
+    # How many developers to fetch in ONE GraphQL request. GitHub prices
+    # GraphQL by nodes requested, and an aliased query of this size rounds
+    # down to zero points, where the same developers fetched one at a time
+    # cost two to four points and sixteen times the round trips.
+    #
+    # Twelve was chosen by measuring the live API: it returned 116
+    # repositories per request with no failures, where sixteen occasionally
+    # drew a 502 and was measurably slower per request. A 502 splits the
+    # batch and retries the halves, so the size is a floor, not a cliff.
+    graph_batch_size: int = 12
+    # Consecutive network failures before a tick gives up and waits. Without
+    # this a DNS outage burns the whole tick budget on doomed requests.
+    network_failure_limit: int = 3
     trending_interval: int = 2700  # seconds between trending sweeps (45 min)
     trending_languages: tuple[str, ...] = DEFAULT_LANGUAGES
     trending_periods: tuple[str, ...] = DEFAULT_PERIODS
@@ -143,11 +162,11 @@ class Config:
             graphql_url=_env("GRAPHQL_URL", "https://api.github.com/graphql"),
             api_min_interval=_env_float("API_MIN_INTERVAL", 1.5),
             web_min_interval=_env_float("WEB_MIN_INTERVAL", 8.0),
-            core_budget_per_hour=_env_int("CORE_BUDGET_PER_HOUR", 600),
-            graphql_budget_per_hour=_env_int("GRAPHQL_BUDGET_PER_HOUR", 600),
+            core_budget_per_hour=_env_int("CORE_BUDGET_PER_HOUR", 300),
+            graphql_budget_per_hour=_env_int("GRAPHQL_BUDGET_PER_HOUR", 900),
             search_budget_per_minute=_env_int("SEARCH_BUDGET_PER_MINUTE", 4),
             search_budget_per_hour=_env_int("SEARCH_BUDGET_PER_HOUR", 400),
-            max_calls_per_cycle=_env_int("MAX_CALLS_PER_CYCLE", 60),
+
             trending_interval=_env_int("TRENDING_INTERVAL", 2700),
             trending_languages=languages or DEFAULT_LANGUAGES,
             trending_periods=periods or DEFAULT_PERIODS,
@@ -155,6 +174,10 @@ class Config:
             graph_expand_per_cycle=_env_int("GRAPHQL_EXPAND_PER_CYCLE", 2),
             graph_max_depth=_env_int("GRAPH_MAX_DEPTH", 2),
             peer_fetch_count=_env_int("PEER_FETCH_COUNT", 6),
+            graph_batch_size=_env_int("GRAPH_BATCH_SIZE", 12),
+            max_calls_per_tick=_env_int("MAX_CALLS_PER_TICK", 25),
+            tick_interval=_env_int("TICK_INTERVAL", 120),
+            network_failure_limit=_env_int("NETWORK_FAILURE_LIMIT", 3),
             per_page=_env_int("PER_PAGE", 30),
             min_stars=_env_int("MIN_STARS", 10),
             exclude_forks=_env_bool("EXCLUDE_FORKS", True),

@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from crawler.config import Config
 from crawler.graph import relevance_score
+from crawler.github import GitHubError, GitHubClient
 from crawler.ratelimit import RateLimiter
 from crawler.heartbeat import Heartbeat, HeartbeatStore
 from crawler.store import CrawlerStore
@@ -266,11 +267,11 @@ class StoreTest(unittest.TestCase):
     def test_unexpanded_developer_frontier(self):
         self.store.upsert_developer({"login": "alice"})
         self.store.upsert_developer({"login": "bob"})
-        frontier = [r["login"] for r in self.store.unexpanded_developers()]
+        frontier = list(self.store.unexpanded_developers())
         self.assertIn("alice", frontier)
 
         self.store.add_edge("developer", "alice", "repo", "acme/widget", "AUTHORED")
-        frontier = [r["login"] for r in self.store.unexpanded_developers()]
+        frontier = list(self.store.unexpanded_developers())
         self.assertNotIn("alice", frontier)
         self.assertIn("bob", frontier)
 
@@ -549,6 +550,171 @@ class WatchdogRunTest(unittest.TestCase):
         (self.data / "stopped-intentionally").write_text("", encoding="utf-8")
         alert = self._run(JobState(loaded=False))
         self.assertIsNone(alert)
+
+
+class SleepAwareTest(unittest.TestCase):
+    """A closed laptop must not look like a broken daemon."""
+
+    def test_a_sleeping_machine_is_not_a_stall(self):
+        # The laptop was closed for 8 hours: the wall clock says the
+        # heartbeat is ancient, but only 4 minutes of AWAKE time passed.
+        alert = evaluate(
+            job=JobState(loaded=True, running=True, runs=3, pid=1),
+            heartbeat=Heartbeat(status="running"),
+            heartbeat_age=8 * 3600.0,
+            runs_delta=0,
+            awake_age=240.0,
+        )
+        self.assertIsNone(alert)
+
+    def test_a_genuinely_wedged_daemon_is_a_stall(self):
+        alert = evaluate(
+            job=JobState(loaded=True, running=True, runs=3, pid=1),
+            heartbeat=Heartbeat(status="running"),
+            heartbeat_age=8 * 3600.0,
+            runs_delta=0,
+            awake_age=8 * 3600.0,
+        )
+        self.assertIsNotNone(alert)
+        self.assertEqual("STALLED", alert.kind)
+
+    def test_repeated_cycle_failures_are_reported(self):
+        # The process never exits, so launchd sees nothing wrong - but the
+        # crawler is failing every cycle.
+        alert = evaluate(
+            job=JobState(loaded=True, running=True, runs=3, pid=1),
+            heartbeat=Heartbeat(status="error", consecutive_errors=5,
+                                last_error="network error: DNS failure"),
+            heartbeat_age=10.0,
+            runs_delta=0,
+            awake_age=10.0,
+        )
+        self.assertIsNotNone(alert)
+        self.assertEqual("FAILING", alert.kind)
+        self.assertIn("DNS failure", alert.detail)
+
+    def test_a_single_failure_is_not_reported(self):
+        alert = evaluate(
+            job=JobState(loaded=True, running=True, runs=3, pid=1),
+            heartbeat=Heartbeat(status="error", consecutive_errors=1, last_error="blip"),
+            heartbeat_age=10.0,
+            runs_delta=0,
+            awake_age=10.0,
+        )
+        self.assertIsNone(alert)
+
+
+class MergeTest(unittest.TestCase):
+    """Merging another device's index into this one."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.local = CrawlerStore(root / "local.db")
+        self.phone = CrawlerStore(root / "phone.db")
+
+    def tearDown(self):
+        self.local.close()
+        self.phone.close()
+        self._tmp.cleanup()
+
+    def _repo(self, slug, stars, forks=1, description="d", topics=""):
+        owner, name = slug.split("/")
+        return {
+            "slug": slug, "owner": owner, "name": name, "description": description,
+            "stars": stars, "forks": forks, "language": "Kotlin", "topics": topics.split(",") if topics else [],
+        }
+
+    def test_a_new_repository_is_added(self):
+        self.phone.upsert_repo(self._repo("newco/thing", 50), "graph")
+        self.local.merge_index(self.phone.db_path)
+        self.assertIsNotNone(self.local.repo("newco/thing"))
+
+    def test_the_higher_star_count_wins(self):
+        self.local.upsert_repo(self._repo("acme/widget", 10), "trending")
+        self.phone.upsert_repo(self._repo("acme/widget", 999), "trending")
+        self.local.merge_index(self.phone.db_path)
+        self.assertEqual(999, self.local.repo("acme/widget")["stars"])
+
+    def test_the_earliest_first_seen_is_kept(self):
+        self.local.upsert_repo(self._repo("acme/widget", 10), "trending")
+        first_local = self.local.repo("acme/widget")["first_seen_at"]
+        self.phone.upsert_repo(self._repo("acme/widget", 20), "trending")
+        self.local.merge_index(self.phone.db_path)
+        self.assertEqual(first_local, self.local.repo("acme/widget")["first_seen_at"])
+
+    def test_duplicate_edges_are_not_duplicated(self):
+        self.local.upsert_repo(self._repo("acme/widget", 10), "graph")
+        self.local.add_edge("developer", "a", "repo", "acme/widget", "AUTHORED")
+        self.phone.upsert_repo(self._repo("acme/widget", 10), "graph")
+        self.phone.add_edge("developer", "a", "repo", "acme/widget", "AUTHORED")
+        before = self.local.edge_count()
+        self.local.merge_index(self.phone.db_path)
+        self.assertEqual(before, self.local.edge_count())
+
+    def test_history_snapshots_are_deduplicated(self):
+        self.local.upsert_repo(self._repo("acme/widget", 10), "trending")
+        self.local.add_snapshot("acme/widget", stars=10, source="trending")
+        self.phone.upsert_repo(self._repo("acme/widget", 10), "trending")
+        self.phone.add_snapshot("acme/widget", stars=10, source="trending")
+        before = self.local.count("repo_snapshots")
+        self.local.merge_index(self.phone.db_path)
+        self.assertEqual(before, self.local.count("repo_snapshots"))
+
+    def test_new_history_snapshots_are_kept(self):
+        self.local.upsert_repo(self._repo("acme/widget", 10), "trending")
+        self.phone.upsert_repo(self._repo("acme/widget", 10), "trending")
+        self.phone.add_snapshot("acme/widget", stars=20, source="trending")
+        before = self.local.count("repo_snapshots")
+        self.local.merge_index(self.phone.db_path)
+        self.assertEqual(before + 1, self.local.count("repo_snapshots"))
+
+
+class BatchSplitTest(unittest.TestCase):
+    """A 502 from GitHub must not lose the whole batch."""
+
+    class StubClient(GitHubClient):
+        """A client that fails on big batches and succeeds on small ones."""
+
+        def __init__(self, limit):
+            self.limit = limit
+            self.calls = []
+            self.log = lambda _m: None
+
+        def graphql(self, query, variables=None):
+            size = sum(1 for k in (variables or {}) if k.startswith("l"))
+            self.calls.append(size)
+            if size > self.limit:
+                raise GitHubError("server error 502", status=502)
+            data = {}
+            for key in (variables or {}):
+                if not key.startswith("l"):
+                    continue
+                index = key[1:]
+                data["d" + index] = {
+                    "login": (variables or {})[key],
+                    "avatarUrl": "", "url": "",
+                    "repositories": {"nodes": []},
+                }
+            return data
+
+    def test_a_server_error_splits_the_batch(self):
+        client = self.StubClient(limit=6)
+        bundles = client.developer_bundles([f"dev{i}" for i in range(12)])
+        self.assertEqual(12, len(bundles))
+        self.assertEqual([12, 6, 6], client.calls)
+
+    def test_a_single_login_is_not_split_further(self):
+        client = self.StubClient(limit=0)
+        with self.assertRaises(GitHubError):
+            client.developer_bundles(["solo"])
+        self.assertEqual([1], client.calls)
+
+    def test_duplicate_logins_are_collapsed(self):
+        client = self.StubClient(limit=100)
+        bundles = client.developer_bundles(["a", "a", "B", "b"])
+        self.assertEqual(2, len(bundles))
+        self.assertEqual([2], client.calls)
 
 
 if __name__ == "__main__":

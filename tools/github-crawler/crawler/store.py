@@ -385,7 +385,7 @@ class CrawlerStore:
             ).fetchall()
         )
 
-    def unexpanded_developers(self, limit: int = 5) -> list[sqlite3.Row]:
+    def unexpanded_developers(self, limit: int = 5) -> list[str]:
         """Developers we know about but have never traversed.
 
         A developer counts as expanded once it has at least one AUTHORED or
@@ -393,10 +393,11 @@ class CrawlerStore:
         pulled. The oldest untouched developer is returned first so the
         frontier is drained deterministically instead of by luck.
         """
-        return list(
-            self._conn.execute(
+        return [
+            row[0]
+            for row in self._conn.execute(
                 """
-                SELECT d.* FROM developers d
+                SELECT d.login FROM developers d
                 LEFT JOIN (
                     SELECT src_id, COUNT(*) AS n FROM edges
                     WHERE src_type='developer' AND relation IN ('AUTHORED','STARRED')
@@ -413,7 +414,7 @@ class CrawlerStore:
                 """,
                 (limit,),
             ).fetchall()
-        )
+        ]
 
     def mark_developer_expanded(self, login: str) -> None:
         """Record that a developer was attempted, even if the attempt failed."""
@@ -648,6 +649,106 @@ class CrawlerStore:
                 "SELECT * FROM api_calls ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
         )
+
+
+    # ------------------------------------------------------------------
+    # merging another device's index
+    # ------------------------------------------------------------------
+    def merge_index(self, other_db: Path, dry_run: bool = False) -> dict:
+        """Merge another crawler's index into this one.
+
+        Both crawlers write the same schema, so the merge is a table-by-
+        table upsert: repositories keep the higher star/fork count and the
+        earliest first-seen date, history snapshots are de-duplicated on
+        (slug, observed_at), and edges are inserted only if new.
+
+        This is how the phone's index is folded back into the laptop's.
+        """
+        other = Path(other_db)
+        if not other.is_file():
+            raise FileNotFoundError(f"no index at {other}")
+        if not dry_run:
+            self._conn.execute("ATTACH DATABASE ? AS other", (str(other),))
+        try:
+            counts: dict[str, int] = {}
+
+            statements = [
+                (
+                    "repos",
+                    """
+                    INSERT INTO main.repos
+                    SELECT * FROM other.repos WHERE true
+                    ON CONFLICT(slug) DO UPDATE SET
+                        stars = MAX(main.repos.stars, excluded.stars),
+                        forks = MAX(main.repos.forks, excluded.forks),
+                        watchers = MAX(COALESCE(main.repos.watchers,0), COALESCE(excluded.watchers,0)),
+                        open_issues = MAX(COALESCE(main.repos.open_issues,0), COALESCE(excluded.open_issues,0)),
+                        description = COALESCE(NULLIF(excluded.description,''), main.repos.description),
+                        topics = CASE WHEN length(COALESCE(excluded.topics,'')) > length(COALESCE(main.repos.topics,''))
+                                     THEN excluded.topics ELSE main.repos.topics END,
+                        first_seen_at = MIN(main.repos.first_seen_at, excluded.first_seen_at),
+                        last_seen_at = MAX(main.repos.last_seen_at, excluded.last_seen_at)
+                    """,
+                ),
+                (
+                    "developers",
+                    """
+                    INSERT INTO main.developers
+                    SELECT * FROM other.developers WHERE true
+                    ON CONFLICT(login) DO UPDATE SET
+                        followers = MAX(COALESCE(main.developers.followers,0), COALESCE(excluded.followers,0)),
+                        following = MAX(COALESCE(main.developers.following,0), COALESCE(excluded.following,0)),
+                        public_repos = MAX(COALESCE(main.developers.public_repos,0), COALESCE(excluded.public_repos,0)),
+                        name = COALESCE(NULLIF(excluded.name,''), main.developers.name),
+                        first_seen_at = MIN(main.developers.first_seen_at, excluded.first_seen_at),
+                        last_seen_at = MAX(main.developers.last_seen_at, excluded.last_seen_at)
+                    """,
+                ),
+                (
+                    "edges",
+                    "INSERT OR IGNORE INTO main.edges "
+                    "(src_type, src_id, dst_type, dst_id, relation, weight, relevance, reason, "
+                    " discovered_at, meta_json) "
+                    "SELECT src_type, src_id, dst_type, dst_id, relation, weight, relevance, reason, "
+                    "discovered_at, meta_json FROM other.edges",
+                ),
+                (
+                    "repo_snapshots",
+                    """
+                    INSERT INTO main.repo_snapshots
+                    (slug, observed_at, stars, forks, open_issues, stars_in_period, period,
+                     trending_rank, trending_language, source)
+                    SELECT s.slug, s.observed_at, s.stars, s.forks, s.open_issues, s.stars_in_period,
+                           s.period, s.trending_rank, s.trending_language, s.source
+                    FROM other.repo_snapshots s
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM main.repo_snapshots m
+                        WHERE m.slug = s.slug AND m.observed_at = s.observed_at
+                    )
+                    """,
+                ),
+            ]
+
+            for table, sql in statements:
+                if dry_run:
+                    before = self._conn.execute(f"SELECT COUNT(*) FROM main.{table}").fetchone()[0]
+                    counts[table] = 0
+                    counts["_" + table] = before
+                else:
+                    self._conn.execute(sql)
+                    counts[table] = self._conn.execute(
+                        f"SELECT COUNT(*) FROM main.{table}"
+                    ).fetchone()[0]
+
+            if not dry_run:
+                self._conn.commit()
+            return counts
+        finally:
+            if not dry_run:
+                try:
+                    self._conn.execute("DETACH DATABASE other")
+                except sqlite3.Error:
+                    pass
 
     # ------------------------------------------------------------------
     # http cache (ETag)
