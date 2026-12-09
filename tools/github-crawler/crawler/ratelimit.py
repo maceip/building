@@ -233,12 +233,14 @@ class RateLimiter:
             # 3am exactly as fast as at 3pm is the thing that gets noticed.
             interval *= self._night_scale()
 
+        # The gap is measured from the END of the previous call, not from
+        # its start. Otherwise a slow response eats into the gap and two
+        # requests can end up a second apart, which is not the pattern a
+        # person produces.
         elapsed = now - self._last_call_at
         if elapsed < interval:
             self._sleep(interval - elapsed)
             now = self._clock()
-
-        self._last_call_at = self._clock()
 
     # ------------------------------------------------------------------
     # Accounting after a call
@@ -255,6 +257,8 @@ class RateLimiter:
             hour_bucket.window_calls += 1
         self.total_api_calls += 1
         self._day_calls += 1
+        # The clock for the next gap starts when this call finished.
+        self._last_call_at = self._clock()
 
         # After a few requests in a row, pause. Reading several pages in a
         # row and then stopping for a while is how people actually browse;
@@ -269,6 +273,7 @@ class RateLimiter:
 
     def record_web_call(self) -> None:
         self.total_web_calls += 1
+        self._last_call_at = self._clock()
 
     def observe_headers(self, headers) -> None:
         """Mirror GitHub's rate-limit headers into our local state."""
