@@ -74,12 +74,14 @@ class RateLimiter:
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
         random_source: Callable[[], float] = random.random,
+        log: Callable[[str], None] | None = None,
     ) -> None:
         self._config = config
         self._sleep = sleeper
         self._clock = clock
         self._wall_clock = wall_clock
         self._random = random_source
+        self._log = log or (lambda _m: None)
         self._last_call_at = 0.0
         self._blocked_until = 0.0
         self._buckets = {
@@ -214,10 +216,16 @@ class RateLimiter:
         interval = self._config.web_min_interval if web else self._config.api_min_interval
 
         if now < self.backoff_until:
-            self._sleep(self.backoff_until - now)
+            wait = self.backoff_until - now
+            if wait > 30.0 and self._log:
+                self._log(f"backing off for {wait:.0f}s")
+            self._sleep(wait)
             now = self._clock()
         if now < self._blocked_until:
-            self._sleep(self._blocked_until - now)
+            wait = self._blocked_until - now
+            if wait > 30.0 and self._log:
+                self._log(f"rate limited - waiting {wait:.0f}s")
+            self._sleep(wait)
             now = self._clock()
 
         if not web:

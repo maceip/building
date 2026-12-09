@@ -154,7 +154,10 @@ class GitHubClient:
                                   int((time.monotonic() - started) * 1000), f"error:{exc}")
                 if attempt == max_attempts:
                     raise GitHubError(f"network error: {exc}", retryable=True) from exc
-                time.sleep(wait)
+                # Retry through the limiter, not a bare sleep: three attempts
+                # seconds apart at the same URL looks like hammering, which
+                # is exactly what GitHub's abuse detection looks for.
+                self.limiter.wait_for_slot(resource=resource, web=not api)
                 continue
 
             duration_ms = int((time.monotonic() - started) * 1000)
@@ -199,7 +202,7 @@ class GitHubClient:
                 self._record_call("api" if api else "web", method, url, status, resource,
                                   None, None, 0, duration_ms, f"server-error retry in {wait:.0f}s")
                 if attempt < max_attempts:
-                    time.sleep(wait)
+                    self.limiter.wait_for_slot(resource=resource, web=not api)
                     continue
                 raise GitHubError(f"server error {status} on {url}", status=status, retryable=True)
 

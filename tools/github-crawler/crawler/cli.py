@@ -89,7 +89,7 @@ def _record_fatal(config: Config, message: str) -> None:
 def _build_stack(config: Config, logger=None):
     token, source = resolve_token(config.token_file)
     store = CrawlerStore(config.db_path)
-    limiter = RateLimiter(config)
+    limiter = RateLimiter(config, log=(lambda m: logger.info(m)) if logger else None)
     # Carry the day's request count across a restart, so the daily ceiling
     # cannot be reset by crashing.
     limiter.seed_daily_count(store.api_call_count_today())
