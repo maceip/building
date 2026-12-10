@@ -3,6 +3,7 @@ package dev.ide.android.litert
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Looper
 import android.util.Log
 import com.google.mlkit.genai.common.DownloadStatus
 import com.google.mlkit.genai.common.FeatureStatus
@@ -55,13 +56,31 @@ class AndroidAiCoreBridge(private val context: Context) : LiteRtAiCoreBridge {
         }.getOrNull()
     }
 
+    @Volatile
+    private var asyncProbeRunning: Boolean = false
+
     override fun probeStatus(): LiteRtAiCoreStatus {
         val nowNs = System.nanoTime()
-        val existing = cachedStatus
-        if (existing != null && (nowNs - cachedStatusAtNs) < 30_000_000_000L) {
-            return existing
+        cachedStatus?.let { cached ->
+            if (nowNs - cachedStatusAtNs < 30_000_000_000L) {
+                return cached
+            }
         }
+        return probeStatusInternal(allowBlockingBinderCheck = false).also {
+            if ((it.available || it.systemServicePresent) && !asyncProbeRunning) {
+                asyncProbeRunning = true
+                Thread({
+                    try {
+                        probeStatusInternal(allowBlockingBinderCheck = true)
+                    } finally {
+                        asyncProbeRunning = false
+                    }
+                }, "ide-aicore-probe").apply { isDaemon = true }.start()
+            }
+        }
+    }
 
+    private fun probeStatusInternal(allowBlockingBinderCheck: Boolean): LiteRtAiCoreStatus {
         val pm = context.packageManager
         val pkgInfo = runCatching {
             pm.getPackageInfo(AICORE_PACKAGE, 0)
@@ -76,21 +95,23 @@ class AndroidAiCoreBridge(private val context: Context) : LiteRtAiCoreBridge {
             context.getSystemService("on_device_intelligence") != null
         }.getOrDefault(false)
 
+        val aiCorePackagePresent = pkgInfo != null || serviceResolvable
         val isMainThread = runCatching {
-            android.os.Looper.getMainLooper()?.isCurrentThread == true
+            Looper.getMainLooper()?.isCurrentThread == true
         }.getOrDefault(false)
-
         var checkError: Throwable? = null
-        val featureStatusCode = if (isMainThread) {
-            null
-        } else {
+        // AiCoreClient's ServiceConnection callbacks post to the main looper, so calling runBlocking { checkStatus() }
+        // on the main thread deadlocks until timeout. Only run the Binder feature-status check off the main thread.
+        val featureStatusCode = if (allowBlockingBinderCheck && !isMainThread && (aiCorePackagePresent || odiServicePresent)) {
             runCatching {
                 runBlocking {
-                    withTimeoutOrNull(1_500L) {
+                    withTimeoutOrNull(450L) {
                         getOrCreateClient()?.checkStatus()
                     }
                 }
             }.onFailure { checkError = it }.getOrNull()
+        } else {
+            null
         }
 
         val featureStatusLabel = when (featureStatusCode) {
@@ -101,7 +122,6 @@ class AndroidAiCoreBridge(private val context: Context) : LiteRtAiCoreBridge {
             else -> null
         }
 
-        val aiCorePackagePresent = pkgInfo != null || serviceResolvable
         val statusRejected = checkError?.message?.let { msg ->
             msg.contains("-101") || msg.contains("not installed", ignoreCase = true)
         } == true || featureStatusCode == FeatureStatus.UNAVAILABLE
@@ -128,7 +148,7 @@ class AndroidAiCoreBridge(private val context: Context) : LiteRtAiCoreBridge {
             modelName = "Gemini Nano (Android AI Core)",
         ).also { computed ->
             cachedStatus = computed
-            cachedStatusAtNs = nowNs
+            cachedStatusAtNs = System.nanoTime()
         }
     }
 

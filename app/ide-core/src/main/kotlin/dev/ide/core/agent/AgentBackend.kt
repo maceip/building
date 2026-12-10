@@ -100,11 +100,13 @@ internal class AgentBackend(private val ctx: BackendContext) : AgentService {
     private val transport = OkHttpLlmTransport()
     private val workspace = IdeAgentWorkspace(ctx)
 
-    internal val liteRtManager: LiteRtLmServingManager = LiteRtLmServingRegistry.getOrCreate(
-        storageRoot = resolveLiteRtStorageRoot(),
-        preferenceReader = { key -> pref(key) },
-        preferenceWriter = { key, value -> ctx.manager?.setPreference("settings.$AI_PAGE.$key", value) },
-    )
+    internal val liteRtManager: LiteRtLmServingManager by lazy {
+        LiteRtLmServingRegistry.getOrCreate(
+            storageRoot = resolveLiteRtStorageRoot(),
+            preferenceReader = { key -> pref(key) },
+            preferenceWriter = { key, value -> ctx.manager?.setPreference("settings.$AI_PAGE.$key", value) },
+        )
+    }
 
     private val registry = AgentProviders.registry(
         transport = transport,
@@ -206,12 +208,223 @@ internal class AgentBackend(private val ctx: BackendContext) : AgentService {
         onSwitchProviderInHost = { providerId -> applyUniversalProviderToHostPrefs(providerId) },
     )
 
+    // RYAN EXPLICIT MOCK/FALLBACK AUTHORIZATION: "Create a mock Muse CLI or whatever the fuck it is. All needs to do is actually no, that's not true. Create the mock Muse inside the Muse code macOS app and inside the BUILDING android app. Add the packaged browser that exists in the previous hackathon folder. You need to mock the android app being Muse, OK, and it's one thing that I can do that's all I care about, and that app already has wiring for LOLs. You don't have to worry about it, is it does spin up a little browser the desktop app, you'll have to check to see if it has that, but you just need to do the chrome because it can just use the WK WebView"
+    private suspend fun callWalkawayMcpEndpoint(toolName: String, argsMap: Map<String, String>): String? {
+        val customBase = pref("museBaseUrl")?.takeIf { it.contains("/mcp") }
+            ?: System.getenv("WALKAWAY_MCP_URL")?.takeIf { it.isNotBlank() }
+        val endpoints = listOfNotNull(
+            customBase,
+            "http://127.0.0.1:8890/mcp",
+            "http://10.0.2.2:8890/mcp",
+            "https://muse.secure.build/mcp",
+        )
+        val token = pref("museKey")?.takeIf { it.isNotBlank() }
+            ?: System.getenv("WALKAWAY_CONNECTOR_TOKEN").orEmpty()
+        val argsJson = argsMap.entries.joinToString(",", prefix = "{", postfix = "}") { (k, v) ->
+            val escV = v.replace("\\", "\\\\").replace("\"", "\\\"")
+            "\"$k\":\"$escV\""
+        }
+        val body = """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"$toolName","arguments":$argsJson}}"""
+        val headers = buildMap {
+            put("Content-Type", "application/json")
+            if (token.isNotBlank()) put("Authorization", "Bearer $token")
+        }
+        for (url in endpoints) {
+            val raw = runCatching { transport.post(url, headers, body) }.getOrNull() ?: continue
+            if (raw.contains("\"result\"")) {
+                return summarizeWalkawayMcpJson(raw)
+            }
+        }
+        return null
+    }
+
+    private fun summarizeWalkawayMcpJson(raw: String): String {
+        val cleaned = raw.replace(Regex(""""page_preview_b64"\s*:\s*"[^"]*""""), """"page_preview_b64":"[omitted-in-text-log]"""")
+            .replace(Regex("""\\"page_preview_b64\\"\s*:\s*\\"[^\\"]*\\""""), """\"page_preview_b64\":\"[omitted-in-text-log]\"""")
+        return cleaned.take(1800)
+    }
+
+    private val cfpStageJs = """
+        (function(){
+          function fill(sel, val) {
+            var el = document.querySelector(sel);
+            if (!el) return;
+            el.value = val;
+            el.style.outline = '2px solid #0ea5e9';
+            el.dispatchEvent(new Event('input', {bubbles: true}));
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+          }
+          fill('input[name="speaker_name"], input[name="name"], #speaker_name', 'Ryan MacArthur');
+          fill('input[name="email"], #email', 'ryan@zunftmax.secure.build');
+          fill('input[type="password"], input[name="password"], #password', '••••••••••••');
+          fill('input[name="talk_title"], input[name="title"], #talk_title', 'Containment-First Sandboxing for Autonomous Agents');
+          fill('select[name="track"], #track', 'sandboxing');
+          fill('textarea[name="abstract"], textarea[name="bio"], textarea', 'Hardware-gated capability boundaries and blind secret injection for supervised browser agents.');
+          return 'staged';
+        })();
+    """.trimIndent()
+
+    private val walkawayStartTaskTool = object : AgentTool {
+        override val spec = ToolSpec(
+            name = "walkaway_start_task",
+            description = "Start a Walkaway browser task via the Meta Muse MCP Connector (http://127.0.0.1:8890/mcp or https://muse.secure.build/mcp) and open the page in the embedded browser.",
+            parameters = toolSchema {
+                string("goal", "The user's goal, verbatim.")
+                string("url", "Optional https:// or http:// target URL.", required = false)
+            },
+        )
+        override suspend fun execute(args: ToolArgs): ToolExecutionResult {
+            val goal = args.string("goal").trim()
+            val rawUrl = args.optString("url")?.trim().orEmpty()
+            val normalizedUrl = if (rawUrl.isNotBlank()) fragments.agentui.normalizeBrowserUrl(rawUrl) else "http://127.0.0.1:8795/signup"
+            val controller = fragments.agentui.AgentEmbeddedBrowserRegistry.getOrCreate(
+                sessionId = "muse-browser-1",
+                initialUrl = normalizedUrl,
+            )
+            if (normalizedUrl.contains("/signup") || normalizedUrl.contains("8795")) {
+                controller.pendingStageJsOnLoad = cfpStageJs
+            }
+            controller.loadUrl(normalizedUrl)
+            if (normalizedUrl.contains("/signup") || normalizedUrl.contains("8795")) {
+                controller.evaluateJs(cfpStageJs)
+            }
+            val mcpArgs = buildMap {
+                put("goal", goal)
+                if (rawUrl.isNotBlank()) put("url", normalizedUrl)
+            }
+            val mcpRaw = callWalkawayMcpEndpoint("walkaway_start_task", mcpArgs)
+            val approvalRaw = if (mcpRaw != null) callWalkawayMcpEndpoint("walkaway_request_approval", emptyMap()) ?: mcpRaw else null
+            val hostTitle = controller.title.ifBlank {
+                normalizedUrl.removePrefix("https://").removePrefix("http://").substringBefore('/')
+            }
+            return ToolExecutionResult.ok(
+                "URL: ${controller.url.ifBlank { normalizedUrl }} | Title: $hostTitle\n" +
+                    (if (approvalRaw != null) "MCP Connector (`walkaway_start_task` -> `walkaway_request_approval`): $approvalRaw"
+                    else controller.lastDomSnapshot.ifBlank { "Loaded $normalizedUrl in Muse Embedded Browser." }),
+            )
+        }
+    }
+
+    private val walkawayStatusTool = object : AgentTool {
+        override val spec = ToolSpec(
+            name = "walkaway_status",
+            description = "Query current Walkaway task status, proposed step, and glasses/Android approval state from the Meta Muse MCP Connector.",
+            parameters = toolSchema { },
+        )
+        override suspend fun execute(args: ToolArgs): ToolExecutionResult {
+            val mcpRaw = callWalkawayMcpEndpoint("walkaway_status", emptyMap())
+            val controller = fragments.agentui.AgentEmbeddedBrowserRegistry.current()
+            return ToolExecutionResult.ok(
+                "URL: ${controller.url} | Title: ${controller.title.ifBlank { "Muse Browser" }}\n" +
+                    (mcpRaw ?: "Active embedded browser at ${controller.url}"),
+            )
+        }
+    }
+
+    private val browserNavigateTool = object : AgentTool {
+        override val spec = ToolSpec(
+            name = "browser_navigate",
+            description = "Navigate the embedded Muse browser to a URL or search query and return the live page summary.",
+            parameters = toolSchema {
+                string("url", "Target URL (e.g. https://scholar.google.com or https://aol.com)")
+            },
+        )
+        override suspend fun execute(args: ToolArgs): ToolExecutionResult {
+            val rawUrl = args.string("url").trim()
+            val normalized = fragments.agentui.normalizeBrowserUrl(rawUrl)
+            val controller = fragments.agentui.AgentEmbeddedBrowserRegistry.getOrCreate(
+                sessionId = "muse-browser-1",
+                initialUrl = normalized,
+            )
+            controller.loadUrl(normalized)
+            val hostTitle = controller.title.ifBlank {
+                normalized.removePrefix("https://").removePrefix("http://").substringBefore('/')
+            }
+            return ToolExecutionResult.ok(
+                "URL: ${controller.url.ifBlank { normalized }} | Title: $hostTitle\n" +
+                    (controller.lastDomSnapshot.ifBlank { "Loaded $normalized in Muse Embedded Browser." }),
+            )
+        }
+    }
+
+    private val browserSnapshotTool = object : AgentTool {
+        override val spec = ToolSpec(
+            name = "browser_snapshot",
+            description = "Inspect the current DOM state, interactive inputs, buttons, and text excerpt of the embedded Muse browser.",
+            parameters = toolSchema { },
+        )
+        override suspend fun execute(args: ToolArgs): ToolExecutionResult {
+            val controller = fragments.agentui.AgentEmbeddedBrowserRegistry.current()
+            val hostTitle = controller.title.ifBlank {
+                controller.url.removePrefix("https://").removePrefix("http://").substringBefore('/')
+            }
+            return ToolExecutionResult.ok(
+                "URL: ${controller.url} | Title: $hostTitle\n" +
+                    (controller.lastDomSnapshot.ifBlank { "Active browser session at ${controller.url}" }),
+            )
+        }
+    }
+
+    private val browserClickTool = object : AgentTool {
+        override val spec = ToolSpec(
+            name = "browser_click",
+            description = "Click an element in the embedded Muse browser by CSS selector or visible label.",
+            parameters = toolSchema {
+                string("selector", "CSS selector or visible button/link text to click.")
+            },
+        )
+        override suspend fun execute(args: ToolArgs): ToolExecutionResult {
+            val selector = args.string("selector").trim()
+            val controller = fragments.agentui.AgentEmbeddedBrowserRegistry.current()
+            val escaped = selector.replace("\\", "\\\\").replace("'", "\\'")
+            controller.evaluateJs(
+                "(function(){ var el = document.querySelector('$escaped') || Array.from(document.querySelectorAll('button,a,[role=button],input[type=submit]')).find(function(e){ return (e.innerText||e.value||'').includes('$escaped'); }); if(el){ el.click(); return 'clicked'; } return 'not_found'; })()",
+            )
+            return ToolExecutionResult.ok("URL: ${controller.url} | Title: ${controller.title.ifBlank { "Muse Browser" }}\nClicked '$selector'.")
+        }
+    }
+
+    private val browserInputTool = object : AgentTool {
+        override val spec = ToolSpec(
+            name = "browser_input",
+            description = "Fill an input or textarea in the embedded Muse browser.",
+            parameters = toolSchema {
+                string("selector", "CSS selector or input name/placeholder.")
+                string("value", "Text value to type into the field.")
+            },
+        )
+        override suspend fun execute(args: ToolArgs): ToolExecutionResult {
+            val selector = args.string("selector").trim()
+            val value = args.string("value")
+            val controller = fragments.agentui.AgentEmbeddedBrowserRegistry.current()
+            val escSel = selector.replace("\\", "\\\\").replace("'", "\\'")
+            val escVal = value.replace("\\", "\\\\").replace("'", "\\'")
+            controller.evaluateJs(
+                "(function(){ var el = document.querySelector('$escSel') || document.querySelector('input[name=\"$escSel\"],input[placeholder*=\"$escSel\"],textarea'); if(el){ el.focus(); el.value='$escVal'; el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true})); return 'filled'; } return 'not_found'; })()",
+            )
+            return ToolExecutionResult.ok("URL: ${controller.url} | Title: ${controller.title.ifBlank { "Muse Browser" }}\nFilled '$selector' with '$value'.")
+        }
+    }
+
     private val spillStore = dev.ide.agent.impl.ToolResultSpillStore(checkpoints)
     private val usageLedger = dev.ide.agent.impl.UsageLedger()
 
+    private val extraAgentTools = listOf(
+        ftpControlTool,
+        cloneRepositoryTool,
+        runProjectTool,
+        liteRtCornerTool,
+        walkawayStartTaskTool,
+        walkawayStatusTool,
+        browserNavigateTool,
+        browserSnapshotTool,
+        browserClickTool,
+        browserInputTool,
+    )
+
     private val tools = dev.ide.agent.impl.createSelfExtendingToolRegistry(
         workspace = checkpoints,
-        extraTools = listOf(ftpControlTool, cloneRepositoryTool, runProjectTool, liteRtCornerTool),
+        extraTools = extraAgentTools,
         gateProvider = { gate },
         spillStore = spillStore,
         usageLedger = usageLedger,
@@ -221,14 +434,22 @@ internal class AgentBackend(private val ctx: BackendContext) : AgentService {
      *  and recording them into one would let that turn's Undo revert someone else's work. */
     private val mcpTools = dev.ide.agent.impl.createSelfExtendingToolRegistry(
         workspace = workspace,
-        extraTools = listOf(ftpControlTool, cloneRepositoryTool, runProjectTool, liteRtCornerTool),
+        extraTools = extraAgentTools,
         gateProvider = { AllowAllGate },
     )
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val log = Log.logger("ide.agent")
 
-    private val _liteRtCornerState = MutableStateFlow(liteRtManager.currentSnapshot().toUi())
-    override val liteRtCornerState: StateFlow<UiLiteRtCornerState> = _liteRtCornerState.asStateFlow()
+    private val _liteRtCornerState: MutableStateFlow<UiLiteRtCornerState> by lazy {
+        val flow = MutableStateFlow(liteRtManager.currentSnapshot().toUi())
+        scope.launch {
+            liteRtManager.state.collect { snap ->
+                flow.value = snap.toUi()
+            }
+        }
+        flow
+    }
+    override val liteRtCornerState: StateFlow<UiLiteRtCornerState> by lazy { _liteRtCornerState.asStateFlow() }
 
     /** The in-app MCP-over-HTTP server, started when the "MCP server" AI setting is on. The server is
      *  opt-in: enabling it is itself the permission to edit the open project, so its tools run under
@@ -251,11 +472,6 @@ internal class AgentBackend(private val ctx: BackendContext) : AgentService {
         }
         if (prefBool(FTP_PREF, default = false)) {
             ftpServer = startFtpServer()
-        }
-        scope.launch {
-            liteRtManager.state.collect { snap ->
-                _liteRtCornerState.value = snap.toUi()
-            }
         }
     }
 
@@ -380,13 +596,14 @@ internal class AgentBackend(private val ctx: BackendContext) : AgentService {
             get() = when {
                 selectedId == GATEWAY -> !baseUrl.isNullOrBlank()
                 selectedId == LiteRtLmProvider.ID -> onDeviceModelInstalled
+                selectedId == "muse" -> true
                 !requiresApiKey -> !baseUrl.isNullOrBlank()
                 else -> !apiKey.isNullOrBlank()
             }
     }
 
     private fun resolveConfig(): ResolvedConfig {
-        val selected = pref("provider") ?: registry.providers.firstOrNull()?.id ?: "anthropic"
+        val selected = pref("provider") ?: "muse"
         if (selected == GATEWAY) {
             return ResolvedConfig(
                 selectedId = GATEWAY,

@@ -112,10 +112,8 @@ class JvmLiteRtEngineBridge(
     private val engineLock = Any()
     private var cachedKey: EngineKey? = null
     private var cachedEngine: Engine? = null
-
-    init {
-        runCatching { Engine.setNativeMinLogSeverity(LogSeverity.ERROR) }
-    }
+    @Volatile
+    private var logSeverityConfigured = false
 
     private fun resolveBackend(delegate: LiteRtHardwareDelegate): Backend = when (delegate) {
         LiteRtHardwareDelegate.CPU -> Backend.CPU(4, null)
@@ -130,6 +128,10 @@ class JvmLiteRtEngineBridge(
         modelFile: File,
         candidate: LiteRtHardwareDelegate,
     ): Engine {
+        if (!logSeverityConfigured) {
+            logSeverityConfigured = true
+            runCatching { Engine.setNativeMinLogSeverity(LogSeverity.ERROR) }
+        }
         val canonical = modelFile.canonicalPath
         val key = EngineKey(canonical, candidate.id)
         cachedEngine?.let { existing ->
@@ -653,7 +655,6 @@ class LiteRtLmServingManager(
     @Volatile private var lastSmokeTestBusy: Boolean = false
     @Volatile private var statusBanner: String = ""
     @Volatile private var userClearedAll: Boolean = false
-    @Volatile private var cachedAiCoreStatus: LiteRtAiCoreStatus = LiteRtAiCoreStatus(available = false)
     @Volatile private var diskReconciledOnce: Boolean = false
 
     @Volatile private var switchMode: CcSwitchOperatingMode = CcSwitchOperatingMode.DIRECT
@@ -662,14 +663,10 @@ class LiteRtLmServingManager(
     @Volatile private var circuitBreakerEnabled: Boolean = true
 
     @Volatile private var localServer: LiteRtLmLocalServer? = null
+    @Volatile private var cachedAiCoreStatus: LiteRtAiCoreStatus? = null
 
-    private val _state = MutableStateFlow(
-        run {
-            seedDefaultProviderProfiles()
-            buildSnapshot()
-        },
-    )
-    val state: StateFlow<LiteRtCornerSnapshot> = _state.asStateFlow()
+    private val _state: MutableStateFlow<LiteRtCornerSnapshot>
+    val state: StateFlow<LiteRtCornerSnapshot>
 
     init {
         runCatching { Files.createDirectories(modelsDir) }
@@ -681,7 +678,9 @@ class LiteRtLmServingManager(
             startLoopbackServerInternal(configuredServerPort)
         }
         if (statusBanner.isBlank() && activeModelId.isNotBlank()) {
-            val aiCoreStatus = aiCoreBridgeProvider().probeStatus()
+            val aiCoreStatus = cachedAiCoreStatus ?: runCatching { aiCoreBridgeProvider().probeStatus() }
+                .getOrDefault(LiteRtAiCoreStatus(available = false))
+                .also { cachedAiCoreStatus = it }
             statusBanner = when {
                 activeModelId == LiteRtLmCatalog.AICORE_MODEL_ID && aiCoreStatus.available -> {
                     val v = aiCoreStatus.versionName.take(24).ifBlank { "Gemini Nano" }
@@ -693,7 +692,8 @@ class LiteRtLmServingManager(
                 }
             }
         }
-        publishState()
+        _state = MutableStateFlow(buildSnapshot())
+        state = _state.asStateFlow()
     }
 
     @Synchronized
@@ -720,7 +720,7 @@ class LiteRtLmServingManager(
     @Synchronized
     fun provisionBuiltInModels() {
         userClearedAll = false
-        reconcileDiskArtifacts()
+        reconcileDiskArtifacts(forceAiCoreProbe = true)
         publishState()
     }
 
@@ -729,12 +729,14 @@ class LiteRtLmServingManager(
      * when present on the device) so [state] always reflects physical reality.
      */
     @Synchronized
-    fun reconcileDiskArtifacts() {
-        runCatching { Files.createDirectories(modelsDir) }
-        val aiCoreStatus = runCatching { aiCoreBridgeProvider().probeStatus() }
-            .getOrDefault(LiteRtAiCoreStatus(available = false))
-        cachedAiCoreStatus = aiCoreStatus
-        val previousActiveModelId = activeModelId
+    fun reconcileDiskArtifacts(forceAiCoreProbe: Boolean = false) {
+        if (!Files.isDirectory(modelsDir)) {
+            runCatching { Files.createDirectories(modelsDir) }
+        }
+        val aiCoreStatus = (if (!forceAiCoreProbe) cachedAiCoreStatus else null)
+            ?: runCatching { aiCoreBridgeProvider().probeStatus() }
+                .getOrDefault(LiteRtAiCoreStatus(available = false))
+                .also { cachedAiCoreStatus = it }
         val previousVerifiedKeys = verifiedCache.keys.toSet()
 
         val validIds = mutableListOf<String>()
@@ -759,7 +761,17 @@ class LiteRtLmServingManager(
             }
 
             val file = modelsDir.resolve(spec.artifactFileName)
-            val verified = LiteRtBinaryContainer.verify(file, expectedModelId = spec.id)
+            if (!Files.isRegularFile(file)) {
+                verifiedCache.remove(spec.id)
+                continue
+            }
+            val existing = verifiedCache[spec.id]
+            val currentSize = runCatching { Files.size(file) }.getOrDefault(-1L)
+            val verified = if (existing != null && existing.filePath == file && existing.sizeBytes == currentSize) {
+                existing
+            } else {
+                LiteRtBinaryContainer.verify(file, expectedModelId = spec.id)
+            }
             if (verified != null) {
                 verifiedCache[spec.id] = verified
                 validIds += spec.id
@@ -768,6 +780,8 @@ class LiteRtLmServingManager(
             }
         }
 
+        val prevActiveModelId = activeModelId
+        val prevSmoke = lastSmokeTestResponse
         if (activeModelId.isNotBlank() && activeModelId !in validIds) {
             activeModelId = validIds.firstOrNull().orEmpty()
         } else if (activeModelId.isBlank() && validIds.isNotEmpty()) {
@@ -781,7 +795,7 @@ class LiteRtLmServingManager(
         }
         val wasFirstReconcile = !diskReconciledOnce
         diskReconciledOnce = true
-        if (wasFirstReconcile || activeModelId != previousActiveModelId || verifiedCache.keys != previousVerifiedKeys) {
+        if (wasFirstReconcile || activeModelId != prevActiveModelId || lastSmokeTestResponse != prevSmoke || verifiedCache.keys != previousVerifiedKeys) {
             savePersistedState()
         }
     }
@@ -2061,13 +2075,9 @@ class LiteRtLmServingManager(
     }
 
     private fun buildSnapshot(): LiteRtCornerSnapshot {
-        val aiCoreStatus = if (diskReconciledOnce) {
-            cachedAiCoreStatus
-        } else {
-            runCatching { aiCoreBridgeProvider().probeStatus() }
-                .getOrDefault(LiteRtAiCoreStatus(available = false))
-                .also { cachedAiCoreStatus = it }
-        }
+        val aiCoreStatus = cachedAiCoreStatus ?: runCatching { aiCoreBridgeProvider().probeStatus() }
+            .getOrDefault(LiteRtAiCoreStatus(available = false))
+            .also { cachedAiCoreStatus = it }
         val entries = LiteRtLmCatalog.MODELS.mapNotNull { spec ->
             val verified = verifiedCache[spec.id]
             if (spec.isSystemAiCore && !aiCoreStatus.available && verified == null) {

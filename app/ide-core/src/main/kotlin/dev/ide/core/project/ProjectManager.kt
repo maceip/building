@@ -311,6 +311,15 @@ class ProjectManager private constructor(
     /** Directories a backup sweeps: the live projects, plus any legacy data still on disk. */
     private val backupRoots: List<Path> get() = listOf(projectsRoot) + legacyDataDirs
 
+    private data class CachedProjectSummary(
+        val wsStamp: PrefsStamp,
+        val unrecognizedMarker: Boolean,
+        val externalMarker: Boolean,
+        val summary: ProjectSummary,
+    )
+
+    private val summaryCache = java.util.concurrent.ConcurrentHashMap<Path, CachedProjectSummary>()
+
     /**
      * Existing projects (subdirs of [projectsRoot] holding a saved model), most-recently-opened first
      * (projects never opened since this was recorded fall to the bottom, ordered by name). The last-opened
@@ -331,33 +340,50 @@ class ProjectManager private constructor(
             .mapNotNull { runCatching { inPlaceFolder(Paths.get(it)) }.getOrNull() }
             .toList()
         return (dirs + linked).distinctBy { it.toAbsolutePath().normalize() }
-            .filter { runCatching { Files.isDirectory(it) && ModelPersistence.exists(it.toString()) }.getOrDefault(false) }
-            .map { dir ->
+            .mapNotNull { dir ->
+                val norm = dir.toAbsolutePath().normalize()
+                val wsStamp = stampOf(dir.resolve(".platform/workspace.json")) ?: return@mapNotNull null
+                val unrecMarker = UnrecognizedProjectMarker.exists(dir)
+                val extMarker = ExternalProjectMarker.exists(dir)
+                val lastOpened = prefs.getProperty(openedKey(dir))?.toLongOrNull() ?: 0L
+                val cached = summaryCache[norm]
+                if (cached != null &&
+                    cached.wsStamp == wsStamp &&
+                    cached.unrecognizedMarker == unrecMarker &&
+                    cached.externalMarker == extMarker
+                ) {
+                    return@mapNotNull cached.summary.copy(
+                        rootPath = dir.toString(),
+                        lastOpened = lastOpened,
+                    )
+                }
                 val proj = runCatching { ModelPersistence.load(dir.toString()) }.getOrNull()?.projects?.firstOrNull()
                 val isAndroid = proj?.modules?.any { m -> m.facets.any { it.tomlTable == AndroidFacetCodec.tomlTable } } ?: false
                 val isNode = proj?.buildSystemId == NodeModuleType.BUILD_SYSTEM.value
                 val isSwift = proj?.buildSystemId == SwiftModuleType.BUILD_SYSTEM.value
                 val isPython = proj?.buildSystemId == PythonModuleType.BUILD_SYSTEM.value
-                val compatibility = ExternalProjectMarker.exists(dir) && proj?.buildSystemId !in setOf(
+                val compatibility = extMarker && proj?.buildSystemId !in setOf(
                     NodeModuleType.BUILD_SYSTEM.value,
                     SwiftModuleType.BUILD_SYSTEM.value,
                     PythonModuleType.BUILD_SYSTEM.value,
                 )
-                ProjectSummary(
+                val summary = ProjectSummary(
                     proj?.name ?: dir.fileName.toString(),
                     dir.toString(),
                     proj?.modules?.size ?: 0,
                     compatibility = compatibility,
                     isAndroid = isAndroid,
-                    lastOpened = prefs.getProperty(openedKey(dir))?.toLongOrNull() ?: 0L,
+                    lastOpened = lastOpened,
                     // Same two conditions as IdeServices.isUnrecognizedProject, read without opening the engine.
-                    unrecognized = proj?.modules.isNullOrEmpty() && UnrecognizedProjectMarker.exists(dir),
+                    unrecognized = proj?.modules.isNullOrEmpty() && unrecMarker,
                     isNode = isNode,
                     isSwift = isSwift,
                     isPython = isPython,
                     ownerAvatarUrl = resolveGitHubOwnerAvatar(dir),
                     tags = resolveProjectTags(dir, isAndroid, isNode, isSwift, isPython, compatibility),
                 )
+                summaryCache[norm] = CachedProjectSummary(wsStamp, unrecMarker, extMarker, summary)
+                summary
             }
             .sortedWith(compareByDescending<ProjectSummary> { it.lastOpened }.thenBy { it.name.lowercase() })
     }
@@ -747,6 +773,7 @@ class ProjectManager private constructor(
      */
     fun warmKotlinCompiler() {
         val compiler = kotlinCompiler ?: return
+        runCatching { sdk() }
         val boot = listOfNotNull(androidTools?.androidJar) + (androidTools?.desugarStubs ?: emptyList())
         runCatching { compiler.warmUp(boot) }
     }
@@ -1054,7 +1081,7 @@ class ProjectManager private constructor(
      * incompatible older app is left for [exportBackup] / the file manager.
      */
     fun importLegacyProjects(): Int {
-        if (preference(LEGACY_IMPORTED_PREF) == "true") return 0
+        if (legacyDataDirs.isEmpty() || preference(LEGACY_IMPORTED_PREF) == "true") return 0
         var imported = 0
         for (legacy in legacyDataDirs) {
             // Current-format workspaces (e.g. this app's earlier internal-storage projects): copy verbatim.
@@ -1219,17 +1246,22 @@ class ProjectManager private constructor(
             hostVersion: String? = null,
             /** Host-private linked workspace roots; only <root>/<binding-id>/project can open in place. */
             permittedInPlaceRoots: List<Path> = emptyList(),
+            /** Optional hook invoked once before the platform SDK / bootClasspath is first used to open, create, or build a project. */
+            onBeforeSdkUse: () -> Unit = {},
         ): ProjectManager {
 
 
             // android.jar carries no java.awt/javax.swing, so a Swing project could not be compiled on
             // device without the owned toolkit's API on the platform classpath (see [SwingApiStubs]).
-            val sdk = SdkData(
-                "android",
-                bootClasspath + listOfNotNull(SwingApiStubs.bundled()?.toString()),
-                buildToolsPath = null,
-                kind = PlatformKind.ANDROID,
-            )
+            val sdk by lazy {
+                onBeforeSdkUse()
+                SdkData(
+                    "android",
+                    bootClasspath + listOfNotNull(SwingApiStubs.bundled()?.toString()),
+                    buildToolsPath = null,
+                    kind = PlatformKind.ANDROID,
+                )
+            }
             // android.jar is the first boot entry; later entries (the desugar stubs) join the compile platform.
             val tools = AndroidDeviceTools(Paths.get(bootClasspath.first()), androidToolsDir, debugKeystore, deviceApiLevel,
                 desugarStubs = bootClasspath.drop(1).map { Paths.get(it) }, r8Shrinker = r8Shrinker, r8MergeDexer = r8MergeDexer,
