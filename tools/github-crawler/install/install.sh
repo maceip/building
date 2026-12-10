@@ -69,7 +69,62 @@ build_menu_app() {
     mkdir -p "$HOME/Applications"
     rm -rf "$MENU_APP"
     cp -R "${TOOL_DIR}/menu/build/GitHubCrawler.app" "$MENU_APP"
-    echo "installed ${MENU_APP}"
+    # Only one copy of the app may exist on disk. A second bundle is a second
+    # LaunchServices identity, and a launch from it is how a second icon gets
+    # into the menu bar.
+    rm -rf "${TOOL_DIR}/menu/build/GitHubCrawler.app"
+    echo "installed ${MENU_APP} (build copy removed)"
+}
+
+menu_pids() {
+    pgrep -x GitHubCrawler 2>/dev/null || true
+}
+
+count_menu_procs() {
+    menu_pids | wc -l | tr -d ' '
+}
+
+# Fails loudly unless exactly one process owns the menu bar.
+verify_single_instance() {
+    local count
+    count=$(count_menu_procs)
+    if [ "${count}" -eq 1 ]; then
+        echo "menu app: exactly one instance (pid $(menu_pids | head -1))"
+        return 0
+    fi
+    if [ "${count}" -eq 0 ]; then
+        echo "menu app: not running" >&2
+        return 1
+    fi
+    echo "menu app: ${count} instances running - expected exactly one" >&2
+    menu_pids | while read -r pid; do echo "  pid ${pid}" >&2; done
+    return 1
+}
+
+# Stops every instance and clears any icon a killed process left behind.
+purge_menu_app() {
+    local pids waited
+    pids=$(menu_pids)
+    if [ -n "${pids}" ]; then
+        echo "${pids}" | while read -r pid; do kill -TERM "${pid}" 2>/dev/null || true; done
+        waited=0
+        while [ "$(count_menu_procs)" -gt 0 ] && [ "${waited}" -lt 50 ]; do
+            sleep 0.2
+            waited=$((waited + 1))
+        done
+        pids=$(menu_pids)
+        if [ -n "${pids}" ]; then
+            echo "${pids}" | while read -r pid; do kill -9 "${pid}" 2>/dev/null || true; done
+            sleep 1
+        fi
+    fi
+    # A process killed with SIGKILL cannot remove its own status item, and the
+    # menu bar host keeps drawing it - an icon with no process behind it.
+    # Restarting the host drops every orphan at once.
+    killall MenuBarAgent 2>/dev/null || true
+    killall SystemUIServer 2>/dev/null || true
+    sleep 1
+    echo "purged every menu app instance and any orphaned menu bar icon"
 }
 
 write_menu_plist() {
@@ -264,6 +319,7 @@ start_agent() {
 case "${1:-install}" in
     --stop|stop)
         stop_agent
+        purge_menu_app
         rm -f "$PLIST" "$WATCHDOG_PLIST" "$MENU_PLIST"
         # Tell the watchdog this was deliberate, so it does not raise an
         # incident for a service the operator asked to stop.
@@ -280,7 +336,16 @@ case "${1:-install}" in
         start_watchdog
         if build_menu_app; then
             write_menu_plist
+            purge_menu_app
             start_menu_app
+            sleep 3
+            if ! verify_single_instance; then
+                echo "retrying from a clean slate" >&2
+                purge_menu_app
+                start_menu_app
+                sleep 3
+                verify_single_instance
+            fi
         fi
         echo
         echo "data:  ${DATA_DIR}"
@@ -298,8 +363,16 @@ case "${1:-install}" in
         rm -f "$MARKER_DISABLED"
         echo "alerts enabled"
         ;;
+    --verify)
+        verify_single_instance
+        echo "app bundles on disk:"
+        find "$HOME/Applications" "${TOOL_DIR}/menu" -maxdepth 3 -name "GitHubCrawler.app" 2>/dev/null | sed 's/^/  /'
+        ;;
+    --purge)
+        purge_menu_app
+        ;;
     *)
-        echo "usage: $0 [install|--stop|--mute|--unmute]" >&2
+        echo "usage: $0 [install|--stop|--verify|--purge|--mute|--unmute]" >&2
         exit 2
         ;;
 esac

@@ -257,18 +257,31 @@ enum Format {
 
 /// Keeps exactly one instance of the status app alive.
 ///
-/// `NSRunningApplication.runningApplications(withBundleIdentifier:)` only
-/// sees apps that LaunchServices knows about, and an app started straight
-/// from `Contents/MacOS` is not registered - so a second launch would not
-/// be detected that way. A PID lock file works for every launch path:
+/// A PID file is not enough. Two launches can both read "no live owner" and
+/// both write, so both win; and a process killed with SIGKILL leaves a lock
+/// that only a liveness check can clear. A kernel lock has neither problem:
 ///
-/// * the lock holds the PID of the instance that owns the menu bar;
-/// * if that PID is still alive, this process is a duplicate and exits;
-/// * if it is dead (a crash, a kill), the lock is stale and is taken over.
+/// * `flock` is atomic - exactly one process can hold it, however the two
+///   were launched and however close together;
+/// * the kernel drops it when the process dies, however it dies, so there
+///   is no stale lock to detect and no takeover path to get wrong;
+/// * it works for every launch path, including a straight `Contents/MacOS`
+///   launch that LaunchServices never registers.
 ///
-/// The lock is also released on a clean exit, so a normal quit leaves
-/// nothing behind.
+/// The descriptor is deliberately kept open for the life of the process:
+/// closing it would release the lock. The file itself is never unlinked,
+/// because unlinking a locked file lets a second instance lock a different
+/// inode and run alongside this one.
 enum SingleInstanceGuard {
+
+    /// The descriptor holding the lock, or -1 when this process holds none.
+    private static var lockFD: Int32 = -1
+
+    /// How long a fresh launch waits for a previous instance to finish
+    /// shutting down before giving up. A restart launches the new process
+    /// while the old one is still tearing down; without this wait the menu
+    /// bar would be left empty by a restart.
+    private static let takeoverWait = 30  // x 100 ms
 
     static func lockPath(config: AppConfig) -> URL {
         URL(fileURLWithPath: config.dataDir, isDirectory: true)
@@ -278,51 +291,55 @@ enum SingleInstanceGuard {
     /// Returns true when this process may take the menu bar.
     static func acquire(config: AppConfig) -> Bool {
         let path = lockPath(config: config)
-        let mine = ProcessInfo.processInfo.processIdentifier
+        try? FileManager.default.createDirectory(
+            at: URL(fileURLWithPath: config.dataDir, isDirectory: true),
+            withIntermediateDirectories: true
+        )
 
-        if let existing = readPID(at: path), existing != mine {
-            if isAlive(existing) {
+        let fd = open(path.path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else {
+            // Refuse rather than run unlocked: a second icon is worse than
+            // no icon, and the operator can see why in the log.
+            NSLog("GitHubCrawler: cannot open the instance lock (errno \(errno)) - exiting")
+            return false
+        }
+
+        for _ in 0..<takeoverWait {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                lockFD = fd
+                writeOwner(fd: fd)
+                return true
+            }
+            guard errno == EWOULDBLOCK else {
+                NSLog("GitHubCrawler: cannot lock the instance lock (errno \(errno)) - exiting")
+                close(fd)
                 return false
             }
-            // Stale lock from a crash or a kill: take it over.
-            try? FileManager.default.removeItem(at: path)
+            usleep(100_000)
         }
 
-        // Write our PID. The write is atomic enough for this purpose: the
-        // file is tiny and the window is a single launch.
-        do {
-            try FileManager.default.createDirectory(
-                at: URL(fileURLWithPath: config.dataDir, isDirectory: true),
-                withIntermediateDirectories: true
-            )
-            try String(mine).write(to: path, atomically: true, encoding: .utf8)
-        } catch {
-            // If the lock cannot be written, carry on rather than refusing
-            // to run at all - the duplicate check is a safety net, not a
-            // hard requirement.
-            NSLog("GitHubCrawler: could not write the instance lock: \(error.localizedDescription)")
-        }
-        return true
+        NSLog("GitHubCrawler: another instance already owns the menu bar - exiting")
+        close(fd)
+        return false
     }
 
     /// Releases the lock, if this process owns it.
     static func release(config: AppConfig) {
-        let path = lockPath(config: config)
-        guard let owner = readPID(at: path),
-              owner == ProcessInfo.processInfo.processIdentifier else { return }
-        try? FileManager.default.removeItem(at: path)
+        guard lockFD >= 0 else { return }
+        flock(lockFD, LOCK_UN)
+        close(lockFD)
+        lockFD = -1
     }
 
-    private static func readPID(at path: URL) -> pid_t? {
-        guard let text = try? String(contentsOf: path, encoding: .utf8),
-              let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)),
-              pid > 0 else { return nil }
-        return pid
-    }
-
-    /// True when a process with that PID is still running.
-    private static func isAlive(_ pid: pid_t) -> Bool {
-        kill(pid, 0) == 0 || errno == EPERM
+    /// Records the owning PID inside the locked file, for diagnostics only.
+    /// The lock is the kernel's; this text decides nothing.
+    private static func writeOwner(fd: Int32) {
+        let text = "\(ProcessInfo.processInfo.processIdentifier)\n"
+        ftruncate(fd, 0)
+        lseek(fd, 0, SEEK_SET)
+        text.withCString { pointer in
+            _ = write(fd, pointer, strlen(pointer))
+        }
     }
 }
 
@@ -379,6 +396,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         refreshTimer?.invalidate()
         refreshTimer = nil
+        // Take the icon down explicitly. A status item that outlives its
+        // process is drawn by the menu bar host with nothing behind it, and
+        // the operator sees two icons and no way to tell which is real.
+        if let item = statusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+        }
         SingleInstanceGuard.release(config: config)
     }
 
