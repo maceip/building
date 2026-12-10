@@ -42,6 +42,12 @@ class AndroidAiCoreBridge(private val context: Context) : LiteRtAiCoreBridge {
     @Volatile
     private var cachedClient: GenerativeModel? = null
 
+    @Volatile
+    private var cachedStatus: LiteRtAiCoreStatus? = null
+
+    @Volatile
+    private var cachedStatusAtNs: Long = 0L
+
     private fun getOrCreateClient(): GenerativeModel? {
         cachedClient?.let { return it }
         return runCatching {
@@ -50,6 +56,12 @@ class AndroidAiCoreBridge(private val context: Context) : LiteRtAiCoreBridge {
     }
 
     override fun probeStatus(): LiteRtAiCoreStatus {
+        val nowNs = System.nanoTime()
+        val existing = cachedStatus
+        if (existing != null && (nowNs - cachedStatusAtNs) < 30_000_000_000L) {
+            return existing
+        }
+
         val pm = context.packageManager
         val pkgInfo = runCatching {
             pm.getPackageInfo(AICORE_PACKAGE, 0)
@@ -64,14 +76,22 @@ class AndroidAiCoreBridge(private val context: Context) : LiteRtAiCoreBridge {
             context.getSystemService("on_device_intelligence") != null
         }.getOrDefault(false)
 
+        val isMainThread = runCatching {
+            android.os.Looper.getMainLooper()?.isCurrentThread == true
+        }.getOrDefault(false)
+
         var checkError: Throwable? = null
-        val featureStatusCode = runCatching {
-            runBlocking {
-                withTimeoutOrNull(2_000L) {
-                    getOrCreateClient()?.checkStatus()
+        val featureStatusCode = if (isMainThread) {
+            null
+        } else {
+            runCatching {
+                runBlocking {
+                    withTimeoutOrNull(1_500L) {
+                        getOrCreateClient()?.checkStatus()
+                    }
                 }
-            }
-        }.onFailure { checkError = it }.getOrNull()
+            }.onFailure { checkError = it }.getOrNull()
+        }
 
         val featureStatusLabel = when (featureStatusCode) {
             FeatureStatus.AVAILABLE -> "AVAILABLE"
@@ -106,7 +126,10 @@ class AndroidAiCoreBridge(private val context: Context) : LiteRtAiCoreBridge {
             versionName = versionName,
             systemServicePresent = odiServicePresent,
             modelName = "Gemini Nano (Android AI Core)",
-        )
+        ).also { computed ->
+            cachedStatus = computed
+            cachedStatusAtNs = nowNs
+        }
     }
 
     override fun generate(

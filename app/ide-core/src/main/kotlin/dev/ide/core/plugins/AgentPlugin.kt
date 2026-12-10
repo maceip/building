@@ -103,8 +103,7 @@ internal object AgentSettingsPage : SettingsPage {
     override val order: Int = 90
 
     override fun onChanged(key: String, values: PreferenceReader) {
-        // Unlike the MCP server, the FTP server starts and stops at once, in the open project.
-        if (key == AgentBackend.FTP_PREF) AgentBackend.forProject(null)?.setFtpServerEnabled(values.bool(key, false))
+        AgentBackend.forProject(null)?.onSettingsPageChanged(key, values)
     }
 
     override fun controls(): List<SettingControl> = listOf(

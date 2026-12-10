@@ -653,6 +653,8 @@ class LiteRtLmServingManager(
     @Volatile private var lastSmokeTestBusy: Boolean = false
     @Volatile private var statusBanner: String = ""
     @Volatile private var userClearedAll: Boolean = false
+    @Volatile private var cachedAiCoreStatus: LiteRtAiCoreStatus = LiteRtAiCoreStatus(available = false)
+    @Volatile private var diskReconciledOnce: Boolean = false
 
     @Volatile private var switchMode: CcSwitchOperatingMode = CcSwitchOperatingMode.DIRECT
     @Volatile private var activeProviderId: String = LiteRtLmCatalog.PROVIDER_ID
@@ -731,6 +733,9 @@ class LiteRtLmServingManager(
         runCatching { Files.createDirectories(modelsDir) }
         val aiCoreStatus = runCatching { aiCoreBridgeProvider().probeStatus() }
             .getOrDefault(LiteRtAiCoreStatus(available = false))
+        cachedAiCoreStatus = aiCoreStatus
+        val previousActiveModelId = activeModelId
+        val previousVerifiedKeys = verifiedCache.keys.toSet()
 
         val validIds = mutableListOf<String>()
         for (spec in LiteRtLmCatalog.MODELS) {
@@ -774,17 +779,51 @@ class LiteRtLmServingManager(
         if (activeModelId.isNotBlank() && lastSmokeTestResponse.startsWith("Error: No LiteRT-LM model is installed")) {
             lastSmokeTestResponse = ""
         }
-        savePersistedState()
+        val wasFirstReconcile = !diskReconciledOnce
+        diskReconciledOnce = true
+        if (wasFirstReconcile || activeModelId != previousActiveModelId || verifiedCache.keys != previousVerifiedKeys) {
+            savePersistedState()
+        }
     }
 
     fun activeInstalledModel(): VerifiedLiteRtArtifact? {
-        reconcileDiskArtifacts()
+        if (!diskReconciledOnce) {
+            reconcileDiskArtifacts()
+        }
         val id = activeModelId
         if (id.isBlank()) return null
-        return verifiedCache[id]
+        val cached = verifiedCache[id]
+        if (cached != null) {
+            val spec = LiteRtLmCatalog.find(id)
+            if (spec?.isSystemAiCore == true || Files.isRegularFile(cached.filePath)) {
+                return cached
+            }
+        }
+        reconcileDiskArtifacts()
+        val refreshedId = activeModelId
+        if (refreshedId.isBlank()) return null
+        return verifiedCache[refreshedId]
     }
 
     fun verifiedArtifact(modelId: String): VerifiedLiteRtArtifact? {
+        if (!diskReconciledOnce) {
+            reconcileDiskArtifacts()
+        }
+        val cached = verifiedCache[modelId]
+        if (cached != null) {
+            val spec = LiteRtLmCatalog.find(modelId)
+            if (spec?.isSystemAiCore == true || Files.isRegularFile(cached.filePath)) {
+                return cached
+            }
+        }
+        val spec = LiteRtLmCatalog.find(modelId)
+        if (spec != null && !spec.isSystemAiCore) {
+            val file = modelsDir.resolve(spec.artifactFileName)
+            if (!Files.isRegularFile(file)) {
+                verifiedCache.remove(modelId)
+                return null
+            }
+        }
         reconcileDiskArtifacts()
         return verifiedCache[modelId]
     }
@@ -2022,8 +2061,13 @@ class LiteRtLmServingManager(
     }
 
     private fun buildSnapshot(): LiteRtCornerSnapshot {
-        val aiCoreStatus = runCatching { aiCoreBridgeProvider().probeStatus() }
-            .getOrDefault(LiteRtAiCoreStatus(available = false))
+        val aiCoreStatus = if (diskReconciledOnce) {
+            cachedAiCoreStatus
+        } else {
+            runCatching { aiCoreBridgeProvider().probeStatus() }
+                .getOrDefault(LiteRtAiCoreStatus(available = false))
+                .also { cachedAiCoreStatus = it }
+        }
         val entries = LiteRtLmCatalog.MODELS.mapNotNull { spec ->
             val verified = verifiedCache[spec.id]
             if (spec.isSystemAiCore && !aiCoreStatus.available && verified == null) {

@@ -60,6 +60,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -257,7 +258,8 @@ fun ProjectsHomeScreen(
     // time it scrolls back into view, and resolving an icon means parsing a manifest and a drawable.
     val icons = remember { ProjectIconCache() }
     val mostRecent = ordered.firstOrNull { it.lastOpened > 0L } ?: ordered.firstOrNull()
-    val agentCfg = remember(backend) { backend?.agent?.config() }
+    val liteRtCorner = backend?.agent?.liteRtCornerState?.collectAsState()?.value
+    val agentCfg = remember(backend, liteRtCorner, projects) { backend?.agent?.config() }
     val activeProvider = remember(agentCfg) {
         agentCfg?.providers?.firstOrNull { it.id == agentCfg.selectedProvider }
     }
@@ -274,7 +276,7 @@ fun ProjectsHomeScreen(
     val triggerRebuildMostRecent: () -> Unit = {
         val target = mostRecent ?: ordered.firstOrNull()
         when {
-            onRebuildProject != null -> onRebuildProject(target)
+            target != null && onRebuildProject != null -> onRebuildProject(target)
             target != null -> {
                 onOpen(target)
                 if (backend?.build?.supported() == true) {
@@ -287,7 +289,7 @@ fun ProjectsHomeScreen(
     val triggerSubmitToStore: () -> Unit = {
         val target = mostRecent ?: ordered.firstOrNull()
         when {
-            onSubmitToStore != null -> onSubmitToStore(target)
+            target != null && onSubmitToStore != null -> onSubmitToStore(target)
             target != null && onExportProject != null -> onExportProject(target)
             target != null -> onOpen(target)
             else -> sheet = HomeSheet.NewProject

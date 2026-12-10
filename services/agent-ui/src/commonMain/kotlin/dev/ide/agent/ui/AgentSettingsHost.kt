@@ -162,6 +162,7 @@ fun AgentSettingsHost(
                                 cfg = agent.config()
                             }
                         },
+                        onOpenLiteRtCorner = onOpenLiteRtCorner,
                     )
                 }
             }
